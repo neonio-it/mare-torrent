@@ -23,6 +23,8 @@ pub struct Settings {
     pub notificar: bool,
     pub tema: Tema,
     pub porta: u16,
+    /// Deixa assistentes de IA controlarem o Maré pelo MCP.
+    pub mcp_ativo: bool,
 }
 
 impl Default for Settings {
@@ -37,6 +39,7 @@ impl Default for Settings {
             notificar: true,
             tema: Tema::Escuro,
             porta: 6891,
+            mcp_ativo: false,
         }
     }
 }

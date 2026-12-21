@@ -2,7 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod controle;
 mod engine;
+mod mcp;
 mod settings;
 mod theme;
 mod util;
@@ -11,6 +13,15 @@ mod widgets;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    // `mare --mcp`: sem janela, conversa com um assistente de IA pela entrada e saída padrão.
+    if std::env::args().nth(1).as_deref() == Some("--mcp") {
+        if let Err(e) = mcp::run() {
+            eprintln!("Maré MCP: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     // Um .torrent ou magnet passado na linha de comando (ex.: "Abrir com" no Explorer).
     let initial = std::env::args().nth(1).and_then(|a| engine::Source::parse(&a));
 

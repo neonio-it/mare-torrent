@@ -21,6 +21,7 @@ Mantido por **Jhonatan Vicentini** ([@JhonatanVicentini](https://github.com/Jhon
 - Limite de velocidade de download e upload
 - Aviso do Windows quando um download termina
 - Tema escuro, claro ou igual ao Windows
+- Assistentes de IA, como o Claude, podem controlar o app por MCP (desligado de fábrica)
 - Ao reabrir, tudo continua de onde parou
 
 Use o Maré para baixar o que você tem direito de baixar: distribuições Linux, conteúdo
@@ -29,6 +30,32 @@ em domínio público ou com licença livre, seus próprios arquivos.
 ## Baixar
 
 As versões prontas ficam em [Releases](https://github.com/neonio-it/mare-torrent/releases).
+
+## Controlar por um assistente (MCP)
+
+O Maré tem um servidor [MCP](https://modelcontextprotocol.io), para pedir coisas como "adiciona
+esse magnet pausado" ou "o que está baixando?" a um assistente que rode no mesmo computador.
+
+1. Em **Configurações → Assistentes de IA (MCP)**, marque a opção e clique em
+   **Copiar configuração do MCP**.
+2. Cole no assistente. No Claude Desktop: Configurações → Desenvolvedor → Editar configuração.
+   Se o arquivo já tiver `mcpServers`, acrescente só a parte `"mare"`. No Claude Code:
+   `claude mcp add mare -- "C:\caminho\Mare.exe" --mcp`
+3. Reinicie o assistente e deixe o Maré aberto.
+
+| Ferramenta | O que faz |
+| --- | --- |
+| `listar_torrents` | Lista com situação, progresso e velocidade, mais o resumo geral |
+| `ver_arquivos` | Mostra os arquivos de um torrent sem baixar |
+| `adicionar_torrent` | Adiciona por magnet, link, info-hash ou arquivo `.torrent`, na pasta padrão |
+| `pausar_torrent` | Pausa |
+| `retomar_torrent` | Retoma; se já terminou, volta a semear |
+| `remover_da_lista` | Tira da lista e mantém os arquivos |
+| `definir_limites` | Muda os limites de velocidade |
+
+O assistente não apaga nem sobrescreve arquivos e não escolhe outra pasta. O `Mare.exe --mcp` que ele
+inicia só repassa os pedidos para o Maré aberto, por uma conexão que não sai do computador
+(`127.0.0.1`) e exige uma senha nova a cada abertura, guardada em `%APPDATA%\Mare\mcp.json`.
 
 ## Compilar
 
@@ -73,6 +100,8 @@ de forma portátil, num pendrive).
 | `src/main.rs` | Abre a janela, ícone, argumento da linha de comando |
 | `src/app.rs` | Toda a interface: barras, lista, diálogos, avisos |
 | `src/engine.rs` | Ponte com o librqbit (runtime tokio, comandos, estado dos torrents) |
+| `src/mcp.rs` | Servidor MCP (`mare --mcp`), iniciado pelo assistente |
+| `src/controle.rs` | Recebe no app aberto os pedidos que vêm do MCP |
 | `src/theme.rs` | Paleta de cores, estilo e fontes (Segoe UI) |
 | `src/widgets.rs` | Peças visuais: barra de progresso, selos, botões, logotipo |
 | `src/settings.rs` | Preferências salvas em JSON |

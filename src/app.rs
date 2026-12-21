@@ -12,6 +12,7 @@ use eframe::egui::{
 };
 
 use crate::{
+    controle::Controle,
     engine::{Engine, EngineEvent, Resolved, Row, Source, Status, Totals, magnet_hash},
     settings::{Settings, Tema},
     theme::{self, Palette, semibold},
@@ -77,6 +78,7 @@ struct Toast {
 
 pub struct MareApp {
     engine: Engine,
+    controle: Controle,
     settings: Settings,
     pal: Palette,
     applied_dark: Option<bool>,
@@ -115,6 +117,7 @@ impl MareApp {
         let engine = Engine::start(cc.egui_ctx.clone(), &settings);
         let mut app = Self {
             engine,
+            controle: Controle::default(),
             pal: Palette::dark(),
             applied_dark: None,
             settings,
@@ -196,6 +199,12 @@ impl MareApp {
                     }
                 }
                 EngineEvent::Added { name } => self.toast(ToastKind::Info, format!("Baixando “{name}”")),
+                EngineEvent::LimitsChanged { down_kbps, up_kbps } => {
+                    self.settings.limite_download_kbps = down_kbps;
+                    self.settings.limite_upload_kbps = up_kbps;
+                    self.save_soon();
+                    self.toast(ToastKind::Info, "Limite de velocidade alterado pelo assistente");
+                }
                 EngineEvent::Error(e) => self.toast(ToastKind::Error, e),
             }
         }
@@ -744,7 +753,7 @@ impl MareApp {
                             })
                             .show(ui, |ui| {
                                 ui.set_max_width(360.0);
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.horizontal(|ui| {
                                     ui.label(RichText::new(glyph).color(fg));
                                     ui.add(egui::Label::new(RichText::new(&t.text).color(p.text)).wrap());
                                 });
@@ -952,6 +961,7 @@ impl MareApp {
         }
         let p = self.pal;
         let mut changed = false;
+        let mut copied = false;
         let mut close = false;
         let modal = egui::Modal::new(Id::unique("config")).frame(dialog_frame(&p)).show(ctx, |ui| {
             ui.set_width(480.0);
@@ -985,6 +995,17 @@ impl MareApp {
                 ui.label(RichText::new("vale quando o Maré abrir de novo").size(12.0).color(p.muted));
             });
 
+            ui.add_space(8.0);
+            widgets::section(ui, &p, "ASSISTENTES DE IA (MCP)");
+            changed |= ui
+                .checkbox(&mut self.settings.mcp_ativo, "Deixar assistentes como o Claude controlarem o Maré")
+                .changed();
+            ui.label(RichText::new("Eles podem ver a lista, adicionar, pausar, retomar, tirar da lista e mudar os limites. Não podem apagar arquivos.").size(12.0).color(p.muted));
+            if self.settings.mcp_ativo && widgets::secondary(ui, "📋  Copiar configuração do MCP").clicked() {
+                ui.ctx().copy_text(crate::mcp::client_config());
+                copied = true;
+            }
+
             ui.add_space(14.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if widgets::primary(ui, &p, "Pronto").clicked() {
@@ -994,6 +1015,9 @@ impl MareApp {
         });
         if changed {
             self.save_soon();
+        }
+        if copied {
+            self.toast(ToastKind::Success, "Configuração copiada. Cole no seu assistente.");
         }
         if close || modal.should_close() {
             self.show_settings = false;
@@ -1006,6 +1030,9 @@ impl eframe::App for MareApp {
         let ctx = ui.ctx().clone();
         self.update_theme(&ctx);
         self.handle_events();
+        if let Some(erro) = self.controle.sincronizar(&self.engine, &self.settings) {
+            self.toast(ToastKind::Error, erro);
+        }
         self.refresh();
         self.handle_input(&ctx);
         if self.add.is_none()
@@ -1036,6 +1063,7 @@ impl eframe::App for MareApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.settings.save();
+        self.controle.parar();
         self.engine.shutdown();
     }
 }
@@ -1153,16 +1181,20 @@ fn folder_picker(ui: &mut Ui, p: &Palette, folder: &mut PathBuf) -> bool {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             // Botão à direita primeiro; o caminho ocupa o resto e é cortado com "…".
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Alterar…").clicked() {
-                    picked = rfd::FileDialog::new()
-                        .set_title("Escolher pasta")
-                        .set_directory(&start_dir)
-                        .pick_folder();
-                }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.label(RichText::new("📁").color(p.muted));
-                    ui.add(egui::Label::new(shown.as_str()).truncate()).on_hover_text(shown.as_str());
+            // O `horizontal` segura a altura em uma linha: sem ele, o campo cresce até
+            // ocupar o diálogo inteiro e empurra o resto para fora da janela.
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Alterar…").clicked() {
+                        picked = rfd::FileDialog::new()
+                            .set_title("Escolher pasta")
+                            .set_directory(&start_dir)
+                            .pick_folder();
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(RichText::new("📁").color(p.muted));
+                        ui.add(egui::Label::new(shown.as_str()).truncate()).on_hover_text(shown.as_str());
+                    });
                 });
             });
         });
