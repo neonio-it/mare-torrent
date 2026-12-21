@@ -85,6 +85,16 @@ impl<S> MaybeDualstackSocket<S> {
 
 impl MaybeDualstackSocket<Socket> {
     fn bind(addr: SocketAddr, opts: BindOpts, is_udp: bool) -> crate::Result<Self> {
+        // On Windows a bound device means IPv4 only, on the address of that device. With the
+        // device gone the address is gone too, so sends fail instead of using another route.
+        #[cfg(windows)]
+        let addr = match opts.device {
+            Some(bd) if addr.ip().is_unspecified() => {
+                SocketAddr::new(bd.ipv4().into(), addr.port())
+            }
+            _ => addr,
+        };
+
         let socket = Socket::new(
             if addr.is_ipv6() {
                 Domain::IPV6

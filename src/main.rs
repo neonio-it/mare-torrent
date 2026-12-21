@@ -6,6 +6,7 @@ mod engine;
 mod settings;
 mod theme;
 mod util;
+mod vpn;
 mod widgets;
 
 use eframe::egui;

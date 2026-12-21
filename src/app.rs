@@ -12,10 +12,12 @@ use eframe::egui::{
 };
 
 use crate::{
-    engine::{Engine, EngineEvent, Resolved, Row, Source, Status, Totals, magnet_hash},
+    engine::{Engine, EngineEvent, EstadoRede, Resolved, Row, Source, Status, Totals, magnet_hash},
     settings::{Settings, Tema},
     theme::{self, Palette, semibold},
-    util, widgets,
+    util,
+    vpn::{self, Adaptador},
+    widgets,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,6 +108,8 @@ pub struct MareApp {
     clipboard_offer: Option<(String, String)>,
     was_focused: bool,
     save_at: Option<Instant>,
+    /// Adaptadores mostrados nas configurações, relidos de tempos em tempos.
+    adaptadores: (Instant, Vec<Adaptador>),
 }
 
 impl MareApp {
@@ -137,6 +141,7 @@ impl MareApp {
             clipboard_offer: None,
             was_focused: false,
             save_at: None,
+            adaptadores: (Instant::now(), vpn::listar()),
         };
         if let Some(src) = initial {
             app.queue.push_back(src);
@@ -174,7 +179,7 @@ impl MareApp {
     fn handle_events(&mut self) {
         for ev in self.engine.poll_events() {
             match ev {
-                EngineEvent::Ready => {}
+                EngineEvent::Ready => self.start_error = None,
                 EngineEvent::StartFailed(e) => self.start_error = Some(e),
                 EngineEvent::Resolved { req, result } => {
                     let Some(dlg) = self.add.as_mut() else { continue };
@@ -206,6 +211,9 @@ impl MareApp {
             return;
         }
         self.last_snapshot = Instant::now();
+        if matches!(self.engine.rede(), EstadoRede::SemVpn(_)) {
+            self.start_error = None;
+        }
         let (rows, totals) = self.engine.snapshot();
         self.totals = totals;
 
@@ -449,7 +457,20 @@ impl MareApp {
                         ui.label(small(format!("DHT {} nós", t.dht_nodes), p.muted));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !self.engine.is_ready() && self.start_error.is_none() {
+                        let rede = self.engine.rede();
+                        match &rede {
+                            EstadoRede::Vpn(a) => {
+                                ui.label(small(format!("🔒 VPN {}", a.nome), p.success))
+                                    .on_hover_text(format!("Torrents só saem por este adaptador ({})", a.ip));
+                            }
+                            EstadoRede::SemVpn(_) => {
+                                ui.label(small("🔒 VPN desconectada".into(), p.danger));
+                            }
+                            EstadoRede::Livre | EstadoRede::Iniciando => {}
+                        }
+                        if matches!(rede, EstadoRede::SemVpn(_)) {
+                            // O aviso acima já explica; não há porta nem início em andamento.
+                        } else if !self.engine.is_ready() && self.start_error.is_none() {
                             ui.label(small("Iniciando…".into(), p.muted));
                             ui.add(egui::Spinner::new().size(12.0));
                         } else if let Some(port) = self.engine.port {
@@ -472,6 +493,14 @@ impl MareApp {
             .frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(20, 16)))
             .show(ui, |ui| {
                 self.banners(ui);
+                if self.rows.is_empty() && matches!(self.engine.rede(), EstadoRede::SemVpn(_)) {
+                    ui.add_space(40.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("Esperando a VPN").font(semibold(16.0)).color(p.muted));
+                        ui.label(RichText::new("Seus downloads voltam para a lista quando ela conectar.").color(p.faint));
+                    });
+                    return;
+                }
                 if self.rows.is_empty() {
                     self.empty_state(ui);
                     return;
@@ -513,6 +542,24 @@ impl MareApp {
                     ui.set_width(ui.available_width());
                     ui.label(RichText::new("O motor de torrent não iniciou").font(semibold(14.0)).color(p.danger));
                     ui.label(RichText::new(err).size(12.5).color(p.danger));
+                });
+            ui.add_space(10.0);
+        }
+        if let EstadoRede::SemVpn(nome) = self.engine.rede() {
+            Frame::new()
+                .fill(p.danger_soft)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("Torrents parados: a VPN não está conectada").font(semibold(14.0)).color(p.danger));
+                    ui.label(
+                        RichText::new(format!(
+                            "O Maré só usa a rede por “{nome}”. Conecte a VPN e tudo continua sozinho, ou troque isso nas configurações."
+                        ))
+                        .size(12.5)
+                        .color(p.danger),
+                    );
                 });
             ui.add_space(10.0);
         }
@@ -953,36 +1000,78 @@ impl MareApp {
         let p = self.pal;
         let mut changed = false;
         let mut close = false;
+        if self.adaptadores.0.elapsed() > Duration::from_secs(2) {
+            self.adaptadores = (Instant::now(), vpn::listar());
+        }
         let modal = egui::Modal::new(Id::unique("config")).frame(dialog_frame(&p)).show(ctx, |ui| {
             ui.set_width(480.0);
             ui.label(RichText::new("Configurações").font(semibold(19.0)));
             ui.add_space(8.0);
 
-            widgets::section(ui, &p, "PASTA PADRÃO DOS DOWNLOADS");
-            if folder_picker(ui, &p, &mut self.settings.pasta_downloads) {
-                changed = true;
-            }
-
-            ui.add_space(8.0);
-            widgets::section(ui, &p, "DEPOIS DE BAIXAR");
-            changed |= ui.checkbox(&mut self.settings.semear_depois, "Continuar compartilhando (semear)").changed();
-            ui.label(RichText::new("Ajuda outras pessoas a baixarem o mesmo arquivo. Desligado, o download para ao terminar.").size(12.0).color(p.muted));
-            changed |= ui.checkbox(&mut self.settings.notificar, "Avisar no Windows quando um download terminar").changed();
-
-            ui.add_space(8.0);
-            widgets::section(ui, &p, "APARÊNCIA");
-            ui.horizontal(|ui| {
-                for (t, label) in [(Tema::Escuro, "Escuro"), (Tema::Claro, "Claro"), (Tema::Sistema, "Igual ao Windows")] {
-                    changed |= ui.selectable_value(&mut self.settings.tema, t, label).changed();
+            // Numa janela baixa as opções rolam e o botão "Pronto" continua à vista.
+            let altura = ctx.content_rect().height() - 170.0;
+            ScrollArea::vertical().max_height(altura).auto_shrink([false, true]).show(ui, |ui| {
+                widgets::section(ui, &p, "PASTA PADRÃO DOS DOWNLOADS");
+                if folder_picker(ui, &p, &mut self.settings.pasta_downloads) {
+                    changed = true;
                 }
-            });
 
-            ui.add_space(8.0);
-            widgets::section(ui, &p, "REDE");
-            ui.horizontal(|ui| {
-                ui.label("Porta");
-                changed |= ui.add(egui::DragValue::new(&mut self.settings.porta).range(1024..=65535)).changed();
-                ui.label(RichText::new("vale quando o Maré abrir de novo").size(12.0).color(p.muted));
+                ui.add_space(8.0);
+                widgets::section(ui, &p, "DEPOIS DE BAIXAR");
+                changed |= ui.checkbox(&mut self.settings.semear_depois, "Continuar compartilhando (semear)").changed();
+                ui.label(RichText::new("Ajuda outras pessoas a baixarem o mesmo arquivo. Desligado, o download para ao terminar.").size(12.0).color(p.muted));
+                changed |= ui.checkbox(&mut self.settings.notificar, "Avisar no Windows quando um download terminar").changed();
+
+                ui.add_space(8.0);
+                widgets::section(ui, &p, "APARÊNCIA");
+                ui.horizontal(|ui| {
+                    for (t, label) in [(Tema::Escuro, "Escuro"), (Tema::Claro, "Claro"), (Tema::Sistema, "Igual ao Windows")] {
+                        changed |= ui.selectable_value(&mut self.settings.tema, t, label).changed();
+                    }
+                });
+
+                ui.add_space(8.0);
+                widgets::section(ui, &p, "REDE");
+                ui.horizontal(|ui| {
+                    ui.label("Porta");
+                    changed |= ui.add(egui::DragValue::new(&mut self.settings.porta).range(1024..=65535)).changed();
+                    ui.label(RichText::new("vale quando o Maré abrir de novo").size(12.0).color(p.muted));
+                });
+
+                ui.add_space(8.0);
+                widgets::section(ui, &p, "VPN");
+                let atual = self.settings.vpn_adaptador.clone();
+                let mut escolha = atual.clone();
+                let titulo = atual.clone().unwrap_or_else(|| "Não exigir VPN".into());
+                egui::ComboBox::from_id_salt("vpn").width(320.0).selected_text(titulo).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut escolha, None, "Não exigir VPN");
+                    for a in &self.adaptadores.1 {
+                        let mut texto = format!("{}  ({})", a.nome, a.ip);
+                        if a.parece_vpn() {
+                            texto.push_str("  🔒");
+                        }
+                        ui.selectable_value(&mut escolha, Some(a.nome.clone()), texto);
+                    }
+                    // A VPN escolhida pode estar desligada agora: continua na lista.
+                    if let Some(nome) = &atual
+                        && !self.adaptadores.1.iter().any(|a| a.nome == *nome)
+                    {
+                        ui.selectable_value(&mut escolha, atual.clone(), format!("{nome}  (desconectada)"));
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Conecte a sua VPN e escolha o adaptador dela. Baixar e semear passam a usar só ela; se ela cair, tudo para até voltar.",
+                    )
+                    .size(12.0)
+                    .color(p.muted),
+                );
+                if escolha != atual {
+                    self.settings.vpn_adaptador = escolha.clone();
+                    self.engine.set_vpn(escolha);
+                    // Salva já: se o app fechar em seguida, a escolha não pode se perder.
+                    self.settings.save();
+                }
             });
 
             ui.add_space(14.0);
@@ -1153,7 +1242,9 @@ fn folder_picker(ui: &mut Ui, p: &Palette, folder: &mut PathBuf) -> bool {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             // Botão à direita primeiro; o caminho ocupa o resto e é cortado com "…".
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // Altura fixa: centralizado, o layout ocuparia toda a altura livre do diálogo.
+            let linha = vec2(ui.available_width(), 30.0);
+            ui.allocate_ui_with_layout(linha, Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Alterar…").clicked() {
                     picked = rfd::FileDialog::new()
                         .set_title("Escolher pasta")

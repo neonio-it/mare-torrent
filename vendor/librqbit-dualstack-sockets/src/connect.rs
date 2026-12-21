@@ -31,6 +31,19 @@ pub async fn tcp_connect<'a>(
         bd.bind_sref(&sref, addr.is_ipv6())?;
     }
 
+    // On Windows also bind to the device's address, so that the connection can't use another one.
+    #[cfg(windows)]
+    let (bind_addr, must_bind) = match opts.bind_device {
+        Some(bd) => (SocketAddr::from((bd.ipv4(), bind_addr.port())), true),
+        None => (bind_addr, false),
+    };
+    #[cfg(not(windows))]
+    let must_bind = false;
+
+    if must_bind && bind_addr.port() == 0 {
+        sref.bind(&bind_addr.into()).map_err(Error::Bind)?;
+    }
+
     if bind_addr.port() > 0 {
         #[cfg(not(windows))]
         sref.set_reuse_port(true).map_err(Error::ReusePort)?;

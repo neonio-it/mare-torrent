@@ -10,6 +10,8 @@ pub struct BindDevice {
     index: NonZeroU32,
     #[allow(unused)]
     name: CString,
+    #[cfg(windows)]
+    ipv4: std::net::Ipv4Addr,
 }
 
 impl BindDevice {
@@ -25,7 +27,39 @@ impl BindDevice {
 
     #[cfg(windows)]
     pub fn new_from_name(name: &str) -> crate::Result<Self> {
-        Err(Error::BindDeviceNotSupported)
+        use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+        use std::net::IpAddr;
+
+        let not_found = || {
+            Error::BindDeviceInvalidError(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "adapter not found or has no IPv4 address",
+            ))
+        };
+        let nic = NetworkInterface::show()
+            .map_err(|e| Error::BindDeviceInvalidError(std::io::Error::other(e.to_string())))?
+            .into_iter()
+            .find(|nic| nic.name == name)
+            .ok_or_else(not_found)?;
+        let ipv4 = nic
+            .addr
+            .iter()
+            .find_map(|a| match a.ip() {
+                IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_link_local() => Some(ip),
+                _ => None,
+            })
+            .ok_or_else(not_found)?;
+        Ok(Self {
+            index: NonZeroU32::new(nic.index).ok_or(Error::BindDeviceInvalid)?,
+            name: CString::new(name).map_err(|_| Error::BindDeviceInvalid)?,
+            ipv4,
+        })
+    }
+
+    /// The adapter's IPv4 address at the time this was created.
+    #[cfg(windows)]
+    pub fn ipv4(&self) -> std::net::Ipv4Addr {
+        self.ipv4
     }
 
     pub fn index(&self) -> NonZeroU32 {
@@ -55,9 +89,34 @@ impl BindDevice {
             .map_err(Error::BindDeviceSetDeviceError)
     }
 
+    /// Only IPv4 is supported on Windows: IPv6 fails instead of going out unbound.
     #[cfg(windows)]
-    pub fn bind_sref(&self, _sref: &socket2::Socket, _is_v6: bool) -> crate::Result<()> {
-        Err(Error::BindDeviceNotSupported)
+    pub fn bind_sref(&self, sref: &socket2::Socket, is_v6: bool) -> crate::Result<()> {
+        use std::os::windows::io::AsRawSocket;
+
+        const IPPROTO_IP: libc::c_int = 0;
+        const IP_UNICAST_IF: libc::c_int = 31;
+
+        if is_v6 {
+            return Err(Error::BindDeviceNotSupported);
+        }
+        // For IPv4 the interface index is expected in network byte order.
+        let index: u32 = self.index.get().to_be();
+        let ret = unsafe {
+            libc::setsockopt(
+                sref.as_raw_socket() as _,
+                IPPROTO_IP,
+                IP_UNICAST_IF,
+                (&raw const index).cast(),
+                size_of::<u32>() as _,
+            )
+        };
+        if ret != 0 {
+            return Err(Error::BindDeviceSetDeviceError(
+                std::io::Error::last_os_error(),
+            ));
+        }
+        Ok(())
     }
 }
 

@@ -722,6 +722,12 @@ impl Session {
                     if let Some(bd) = opts.bind_device_name.as_ref() {
                         b = b.interface(bd);
                     }
+                    // There's no .interface() on Windows. Binding to the device's IPv4 address
+                    // also makes reqwest skip IPv6 addresses.
+                    #[cfg(windows)]
+                    if let Some(bd) = bind_device.as_ref() {
+                        b = b.local_address(std::net::IpAddr::V4(bd.ipv4()));
+                    }
                     b
                 };
 
