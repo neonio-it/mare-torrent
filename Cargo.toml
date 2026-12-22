@@ -16,6 +16,7 @@ dirs = "7.0.0"
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard", "accesskit"] }
 getrandom = "0.4"
 librqbit = "9.1"
+network-interface = "2.0.5"
 notify-rust = "4.19.0"
 rfd = "0.18.0"
 rmcp = { version = "3.16.0", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
@@ -28,3 +29,9 @@ lto = "thin"
 codegen-units = 1
 strip = true
 opt-level = 3
+
+# Cópias com um ajuste pequeno para prender o tráfego a um adaptador de rede no Windows (VPN).
+# O que mudou e por quê: vendor/README.md.
+[patch.crates-io]
+librqbit = { path = "vendor/librqbit" }
+librqbit-dualstack-sockets = { path = "vendor/librqbit-dualstack-sockets" }

@@ -23,6 +23,8 @@ pub struct Settings {
     pub notificar: bool,
     pub tema: Tema,
     pub porta: u16,
+    /// Adaptador de rede da VPN. Com ele escolhido, torrent só funciona por esse adaptador.
+    pub vpn_adaptador: Option<String>,
     /// Deixa assistentes de IA controlarem o Maré pelo MCP.
     pub mcp_ativo: bool,
 }
@@ -39,6 +41,7 @@ impl Default for Settings {
             notificar: true,
             tema: Tema::Escuro,
             porta: 6891,
+            vpn_adaptador: None,
             mcp_ativo: false,
         }
     }

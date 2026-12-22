@@ -21,7 +21,7 @@ use tokio::{
 };
 
 use crate::{
-    engine::{Action, Engine, EngineEvent, Remote, Resolution, Resolved, Row, Source, Status, Totals},
+    engine::{Action, Engine, EngineEvent, EstadoRede, Remote, Resolution, Resolved, Row, Source, Status, Totals},
     settings::{Settings, data_dir},
 };
 
@@ -201,12 +201,14 @@ async fn atender_conexao(mut stream: TcpStream, senha: String, remote: Remote, p
 async fn atender(pedido: Pedido, remote: &Remote, prefs: &RwLock<Preferencias>) -> Result<Value, String> {
     match pedido {
         Pedido::Listar { filtro, busca } => {
-            if remote.session().is_none() {
-                return Err("O motor de torrent ainda não iniciou. Tente em alguns segundos; se continuar, a janela do Maré mostra o motivo.".into());
-            }
+            remote.wait_session().await?;
             let (rows, totals) = remote.snapshot();
             let p = prefs.read().unwrap().clone();
-            Ok(listar(&rows, totals, &p, filtro.as_deref(), busca.as_deref()))
+            let mut v = listar(&rows, totals, &p, filtro.as_deref(), busca.as_deref());
+            if let EstadoRede::Vpn(a) = remote.rede() {
+                v["geral"]["vpn"] = json!(a.nome);
+            }
+            Ok(v)
         }
         Pedido::VerArquivos { origem } => Ok(match resolver(remote, &origem).await? {
             Resolution::Already { name, info_hash } => json!({ "ja_na_lista": true, "nome": name, "hash": info_hash }),
@@ -279,6 +281,7 @@ fn escolher(r: &mut Resolved, indices: &[usize]) -> Result<(), String> {
 }
 
 async fn agir(remote: &Remote, hash: &str, action: Action) -> Result<Value, String> {
+    remote.wait_session().await?;
     let row = remote
         .snapshot()
         .0
@@ -387,17 +390,17 @@ mod tests {
     }
 
     /// Um Maré sem sessão de torrent: basta para testar a porta de entrada.
-    fn servidor() -> (tokio::runtime::Runtime, u16) {
+    fn servidor(rede: EstadoRede) -> (tokio::runtime::Runtime, u16) {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let listener = rt.block_on(TcpListener::bind(("127.0.0.1", 0))).unwrap();
         let porta = listener.local_addr().unwrap().port();
-        rt.spawn(servir(listener, "certa".into(), Remote::sem_sessao(), Default::default()));
+        rt.spawn(servir(listener, "certa".into(), Remote::sem_sessao(rede), Default::default()));
         (rt, porta)
     }
 
     #[test]
     fn sem_a_senha_nao_responde() {
-        let (rt, porta) = servidor();
+        let (rt, porta) = servidor(EstadoRede::Livre);
         rt.block_on(async {
             let errada = r#"{"senha":"errada","pedido":{"acao":"limites","download_kbps":1,"upload_kbps":1}}"#;
             assert_eq!(enviar_cru(porta, &format!("{errada}\n")).await, "");
@@ -407,12 +410,29 @@ mod tests {
 
     #[test]
     fn com_a_senha_responde() {
-        let (rt, porta) = servidor();
+        let (rt, porta) = servidor(EstadoRede::Livre);
         rt.block_on(async {
             let stream = TcpStream::connect(("127.0.0.1", porta)).await.unwrap();
             let pedido = Pedido::Limites { download_kbps: Some(500), upload_kbps: None };
             let v = conversar(stream, Envelope { senha: "certa".into(), pedido }).await.unwrap().unwrap();
             assert_eq!(v, json!({ "limite_download_kbps": 500, "limite_upload_kbps": 0 }));
+        });
+    }
+
+    #[test]
+    fn sem_a_vpn_avisa_e_nao_adiciona() {
+        let (rt, porta) = servidor(EstadoRede::SemVpn("ProtonVPN".into()));
+        rt.block_on(async {
+            let origem = "a".repeat(40);
+            for pedido in [
+                Pedido::Listar { filtro: None, busca: None },
+                Pedido::Adicionar { origem, arquivos: None, pausado: false },
+                Pedido::Retomar { hash: "b".repeat(40) },
+            ] {
+                let stream = TcpStream::connect(("127.0.0.1", porta)).await.unwrap();
+                let r = conversar(stream, Envelope { senha: "certa".into(), pedido }).await.unwrap();
+                assert!(r.unwrap_err().contains("VPN"));
+            }
         });
     }
 }
