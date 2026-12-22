@@ -19,12 +19,28 @@ Mantido por **Jhonatan Vicentini** ([@JhonatanVicentini](https://github.com/Jhon
 - Menu do botão direito em cada download
 - Filtros (baixando, semeando, concluídos, pausados, com erro) e busca por nome
 - Limite de velocidade de download e upload
+- VPN obrigatória (opcional): torrents só usam o adaptador da VPN e param se ela cair
 - Aviso do Windows quando um download termina
 - Tema escuro, claro ou igual ao Windows
 - Ao reabrir, tudo continua de onde parou
 
 Use o Maré para baixar o que você tem direito de baixar: distribuições Linux, conteúdo
 em domínio público ou com licença livre, seus próprios arquivos.
+
+## Usar com VPN
+
+O Maré não traz uma VPN: ele usa a que você já tem (WireGuard, OpenVPN ou o app do provedor).
+
+1. Conecte a VPN.
+2. Em **Configurações → VPN**, escolha o adaptador dela.
+
+A partir daí, baixar e semear passam só por esse adaptador: conexões com os pares, DHT e
+trackers. Se a VPN cair, o motor para, e volta sozinho quando ela reconectar. Se ela já
+estiver desligada quando o Maré abrir, nada sai até ela conectar.
+
+- Com a VPN, o Maré usa só IPv4 e desliga o UPnP e a busca de pares na rede local.
+- Os nomes dos trackers são resolvidos pelo DNS do Windows. A maioria das VPNs cuida disso.
+- Para receber conexões de fora ao semear, a VPN precisa oferecer redirecionamento de porta.
 
 ## Baixar
 
@@ -73,10 +89,12 @@ de forma portátil, num pendrive).
 | `src/main.rs` | Abre a janela, ícone, argumento da linha de comando |
 | `src/app.rs` | Toda a interface: barras, lista, diálogos, avisos |
 | `src/engine.rs` | Ponte com o librqbit (runtime tokio, comandos, estado dos torrents) |
+| `src/vpn.rs` | Lista os adaptadores de rede e diz se o da VPN está no ar |
 | `src/theme.rs` | Paleta de cores, estilo e fontes (Segoe UI) |
 | `src/widgets.rs` | Peças visuais: barra de progresso, selos, botões, logotipo |
 | `src/settings.rs` | Preferências salvas em JSON |
 | `src/util.rs` | Formatação de tamanhos, velocidades e tempos |
+| `vendor/` | Cópias do librqbit com um ajuste para a VPN no Windows ([detalhes](vendor/README.md)) |
 | `scripts/compilar-e-assinar.ps1` | Compila e assina o executável |
 
 ## Licença e autoria
