@@ -12,6 +12,7 @@ use eframe::egui::{
 };
 
 use crate::{
+    controle::Controle,
     engine::{Engine, EngineEvent, EstadoRede, Resolved, Row, Source, Status, Totals, magnet_hash},
     settings::{Settings, Tema},
     theme::{self, Palette, semibold},
@@ -79,6 +80,7 @@ struct Toast {
 
 pub struct MareApp {
     engine: Engine,
+    controle: Controle,
     settings: Settings,
     pal: Palette,
     applied_dark: Option<bool>,
@@ -119,6 +121,7 @@ impl MareApp {
         let engine = Engine::start(cc.egui_ctx.clone(), &settings);
         let mut app = Self {
             engine,
+            controle: Controle::default(),
             pal: Palette::dark(),
             applied_dark: None,
             settings,
@@ -201,6 +204,12 @@ impl MareApp {
                     }
                 }
                 EngineEvent::Added { name } => self.toast(ToastKind::Info, format!("Baixando “{name}”")),
+                EngineEvent::LimitsChanged { down_kbps, up_kbps } => {
+                    self.settings.limite_download_kbps = down_kbps;
+                    self.settings.limite_upload_kbps = up_kbps;
+                    self.save_soon();
+                    self.toast(ToastKind::Info, "Limite de velocidade alterado pelo assistente");
+                }
                 EngineEvent::Error(e) => self.toast(ToastKind::Error, e),
             }
         }
@@ -791,7 +800,7 @@ impl MareApp {
                             })
                             .show(ui, |ui| {
                                 ui.set_max_width(360.0);
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.horizontal(|ui| {
                                     ui.label(RichText::new(glyph).color(fg));
                                     ui.add(egui::Label::new(RichText::new(&t.text).color(p.text)).wrap());
                                 });
@@ -999,6 +1008,7 @@ impl MareApp {
         }
         let p = self.pal;
         let mut changed = false;
+        let mut copied = false;
         let mut close = false;
         if self.adaptadores.0.elapsed() > Duration::from_secs(2) {
             self.adaptadores = (Instant::now(), vpn::listar());
@@ -1072,6 +1082,17 @@ impl MareApp {
                     // Salva já: se o app fechar em seguida, a escolha não pode se perder.
                     self.settings.save();
                 }
+
+                ui.add_space(8.0);
+                widgets::section(ui, &p, "ASSISTENTES DE IA (MCP)");
+                changed |= ui
+                    .checkbox(&mut self.settings.mcp_ativo, "Deixar assistentes como o Claude controlarem o Maré")
+                    .changed();
+                ui.label(RichText::new("Eles podem ver a lista, adicionar, pausar, retomar, tirar da lista e mudar os limites. Não podem apagar arquivos.").size(12.0).color(p.muted));
+                if self.settings.mcp_ativo && widgets::secondary(ui, "📋  Copiar configuração do MCP").clicked() {
+                    ui.ctx().copy_text(crate::mcp::client_config());
+                    copied = true;
+                }
             });
 
             ui.add_space(14.0);
@@ -1084,6 +1105,9 @@ impl MareApp {
         if changed {
             self.save_soon();
         }
+        if copied {
+            self.toast(ToastKind::Success, "Configuração copiada. Cole no seu assistente.");
+        }
         if close || modal.should_close() {
             self.show_settings = false;
         }
@@ -1095,6 +1119,9 @@ impl eframe::App for MareApp {
         let ctx = ui.ctx().clone();
         self.update_theme(&ctx);
         self.handle_events();
+        if let Some(erro) = self.controle.sincronizar(&self.engine, &self.settings) {
+            self.toast(ToastKind::Error, erro);
+        }
         self.refresh();
         self.handle_input(&ctx);
         if self.add.is_none()
@@ -1125,6 +1152,7 @@ impl eframe::App for MareApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.settings.save();
+        self.controle.parar();
         self.engine.shutdown();
     }
 }
