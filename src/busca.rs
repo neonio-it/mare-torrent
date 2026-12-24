@@ -514,8 +514,9 @@ fn ler_item(item: Node, fonte: &Fonte, base: &Url) -> Option<Resultado> {
     })
 }
 
+/// Sem diferenciar maiúsculas: cada site escreve de um jeito (`infoHash`, `infohash`).
 fn filho<'a, 'i>(n: Node<'a, 'i>, nome: &str) -> Option<Node<'a, 'i>> {
-    n.children().find(|c| c.tag_name().name() == nome)
+    n.children().find(|c| c.tag_name().name().eq_ignore_ascii_case(nome))
 }
 
 fn texto(n: Node, nome: &str) -> Option<String> {
@@ -622,6 +623,8 @@ pub mod tests {
             "/dl/fora" => ("302 Found", "Location: http://outro.exemplo/x.torrent\r\n".into(), String::new()),
             "/final.torrent" => (ok, String::new(), "d4:infoe".into()),
             "/rss" => (ok, String::new(), RSS.into()),
+            // Como o Academic Torrents: <infohash> em minúsculas e o link é a página do torrent.
+            "/academico" => (ok, String::new(), format!("<rss><channel><title>AT</title><item><title>enwiki</title><infohash>{H1}</infohash><guid>https://x.org/details/{H1}</guid><link>https://x.org/details/{H1}</link><size>27131096080</size></item></channel></rss>")),
             "/noticias" => (ok, String::new(), "<rss><channel><item><title>Oi</title><link>http://x/y</link></item></channel></rss>".into()),
             _ => ("404 Not Found", String::new(), "<html>nada".into()),
         }
@@ -702,6 +705,15 @@ pub mod tests {
         // Com {busca}, quem escolhe é o site.
         let f = testar("", &format!("{base}/rss?q={{busca}}"), "").await.unwrap();
         assert_eq!(tudo(f, "ubuntu").await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn rss_so_com_o_hash() {
+        let base = servidor().await;
+        let f = testar("", &format!("{base}/academico"), "").await.unwrap();
+        let r = tudo(f, "enwiki").await.unwrap();
+        assert_eq!(r[0].tamanho, Some(27131096080));
+        assert!(matches!(r[0].origem(), Source::Magnet(m) if m.ends_with(H1)));
     }
 
     #[tokio::test]
