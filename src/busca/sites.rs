@@ -139,7 +139,7 @@ fn ler_linuxtracker(html: &str, fonte: &str) -> Result<Vec<Resultado>, String> {
                 tamanho: colunas.get(3).and_then(|c| ler_tamanho(&conteudo(c, "</td"))),
                 seeds: numero("seeds"),
                 pares: numero("leeches"),
-                data: None,
+                data: colunas.iter().filter(|c| tem_classe(c, "muted-cell")).find_map(|c| ler_data(&conteudo(c, "</td"))),
                 // O magnet do site não traz o tracker; o .torrent traz.
                 link: format!("https://linuxtracker.org/torrents/{hash}/download/"),
                 hash: Some(hash),

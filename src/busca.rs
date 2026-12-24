@@ -576,7 +576,7 @@ fn ler_tamanho(t: &str) -> Option<u64> {
     Some((n * vezes) as u64).filter(|n| *n > 0)
 }
 
-/// "Tue, 22 Dec 2026 10:00:00 +0000" ou "2026-12-22T10:00:00Z" viram "22/12/2026".
+/// "Tue, 22 Dec 2026 10:00:00 +0000", "Dec 22, 2026" ou "2026-12-22T10:00:00Z" viram "22/12/2026".
 fn ler_data(t: &str) -> Option<String> {
     const MESES: [&str; 12] =
         ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
@@ -585,9 +585,14 @@ fn ler_data(t: &str) -> Option<String> {
         let (ano, mes, dia) = (p.next()??, p.next()??, p.next()??);
         (dia, mes, ano)
     } else {
-        let mut p = t.split_once(',').map_or(t, |(_, r)| r).split_whitespace();
-        let dia = p.next()?.parse().ok()?;
-        let mes = p.next()?.to_ascii_lowercase();
+        let mut p = t.split([',', ' ']).filter(|p| !p.is_empty()).skip_while(|p| {
+            let p = p.to_ascii_lowercase();
+            p.parse::<u32>().is_err() && !MESES.iter().any(|m| p.starts_with(m))
+        });
+        let (a, b) = (p.next()?, p.next()?);
+        // O mês vem antes ou depois do dia.
+        let (dia, mes) = if let Ok(dia) = a.parse() { (dia, b) } else { (b.parse().ok()?, a) };
+        let mes = mes.to_ascii_lowercase();
         let mes = MESES.iter().position(|m| mes.starts_with(m))? as u32 + 1;
         (dia, mes, p.next()?.parse().ok()?)
     };
@@ -696,7 +701,7 @@ pub mod tests {
     // Montada com os seletores do Jackett (a.torrent-name, td.seeds, td.leeches, tamanho na 4ª coluna).
     const LINUXTRACKER: &str = r#"<html><table class="torrent-table"><thead><tr><th>Torrent</th></tr></thead><tbody>
 <tr><td><a class="torrent-name" href="/torrents/3b7cdf4b86f5cc771d99cab9709fddffde34cc04/">debian-13.4.0 &amp; <b>source</b></a></td>
-<td><a href="/c/1">Debian</a></td><td>2026-01-10</td><td class="size"> 3.8 GB </td><td class="num seeds">2</td><td class='leeches'>1</td><td>0</td></tr>
+<td><a href="/c/1">Debian</a></td><td class="muted-cell">Dec 24, 2026</td><td class="size"> 3.8 GB </td><td class="num seeds">2</td><td class='leeches'>1</td><td>0</td></tr>
 <tr><td><a href="/torrents/nao-e-hash/" class="torrent-name">estranho</a></td><td></td><td></td><td></td></tr>
 </tbody></table></html>"#;
 
@@ -778,6 +783,7 @@ pub mod tests {
         assert_eq!((r.len(), r[1].titulo.as_str()), (2, "debian-13.3.0 & source"));
         assert_eq!((r[0].titulo.as_str(), r[0].seeds, r[0].pares), ("debian-13.4.0 & source", Some(2), Some(1)));
         assert_eq!(r[0].tamanho, ler_tamanho("3.8 GB"));
+        assert_eq!(r[0].data.as_deref(), Some("24/12/2026"));
         assert!(matches!(r[0].origem(), Source::Url(u)
             if u == "https://linuxtracker.org/torrents/3b7cdf4b86f5cc771d99cab9709fddffde34cc04/download/"));
         assert!(tudo(f, "nada").await.unwrap().is_empty());
@@ -826,6 +832,8 @@ pub mod tests {
     fn formatos_de_fora() {
         assert_eq!(com_termo("http://x/?q={busca}", "a&b ç"), "http://x/?q=a%26b%20%C3%A7");
         assert_eq!(ler_data("2026-12-02T10:00:00Z").as_deref(), Some("02/12/2026"));
+        assert_eq!(ler_data("Tue, 22 Dec 2026 10:00:00 +0000").as_deref(), Some("22/12/2026"));
+        assert_eq!(ler_data("Jan 5, 2026").as_deref(), Some("05/01/2026"));
         assert_eq!(ler_data("ontem"), None);
         assert_eq!(ler_data("éééééééé"), None);
         assert_eq!(ler_tamanho("0"), None);
