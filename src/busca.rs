@@ -1,8 +1,7 @@
 //! Busca de torrents nas fontes que a pessoa cadastrou.
 //!
 //! Tipos de fonte: Torznab (o formato do Jackett e do Prowlarr, que buscam em vários sites),
-//! RSS com torrents e o Internet Archive, consultado direto pela API pública dele. Nenhuma
-//! vem ligada: é a pessoa que adiciona.
+//! RSS com torrents e sites que o Maré sabe consultar direto (`sites.rs`). Nenhuma vem ligada: é a pessoa que adiciona.
 //!
 //! As consultas saem pela rede normal, mesmo com a VPN exigida: o Jackett costuma estar neste
 //! computador ou na rede local, onde o adaptador da VPN não chega. Pelo mesmo motivo, um
@@ -18,10 +17,11 @@ use std::{
 use reqwest::{Client, StatusCode, Url, header::LOCATION, redirect::Policy};
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::task::JoinSet;
 
 use crate::engine::{Source, magnet_hash};
+
+pub mod sites;
 
 /// Vários clientes MCP desistem em 60 segundos; uma fonte lenta não pode segurar as outras.
 const TEMPO_BUSCA: Duration = Duration::from_secs(40);
@@ -29,8 +29,6 @@ const TEMPO_TESTE: Duration = Duration::from_secs(15);
 const MAX_RESPOSTA: usize = 16 * 1024 * 1024;
 /// No endereço de um RSS que aceita pesquisa, marca onde entra o texto buscado.
 pub const MARCA_BUSCA: &str = "{busca}";
-pub const INTERNET_ARCHIVE: &str = "https://archive.org/advancedsearch.php";
-const MAX_ARCHIVE: &str = "100";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -38,6 +36,7 @@ pub enum Tipo {
     Torznab,
     Rss,
     InternetArchive,
+    LinuxTracker,
 }
 
 impl Tipo {
@@ -45,7 +44,7 @@ impl Tipo {
         match self {
             Tipo::Torznab => "Torznab",
             Tipo::Rss => "RSS",
-            Tipo::InternetArchive => "Busca direta",
+            Tipo::InternetArchive | Tipo::LinuxTracker => "Busca direta",
         }
     }
 }
@@ -165,10 +164,10 @@ pub async fn buscar(fontes: Vec<Fonte>, termo: String, mut chegou: impl FnMut(St
 
 async fn consultar(f: &Fonte, termo: &str) -> Result<Vec<Resultado>, String> {
     let cliente = cliente(Policy::default())?;
-    if f.tipo == Tipo::InternetArchive {
-        let Some(url) = url_archive(&endereco(&f.url)?, termo) else { return Ok(Vec::new()) };
+    if let Some(site) = sites::SITES.iter().find(|s| s.tipo == f.tipo) {
+        let Some(url) = (site.montar)(&endereco(&f.url)?, termo) else { return Ok(Vec::new()) };
         let (status, corpo) = pegar(&cliente, url).await?;
-        return ler_archive(&corpo, &f.nome).map_err(|e| explicar(status, e));
+        return (site.ler)(&corpo, &f.nome).map_err(|e| explicar(status, e));
     }
     let modelo = f.url.contains(MARCA_BUSCA);
     let url = match f.tipo {
@@ -217,8 +216,8 @@ async fn testar_sem_limite(nome: &str, url: &str, chave: &str) -> Result<Fonte, 
 
     let original = endereco(texto)?;
     // Qualquer endereço do site serve: a consulta é sempre a mesma.
-    if matches!(original.host_str(), Some("archive.org" | "www.archive.org")) {
-        let f = fonte(Tipo::InternetArchive, INTERNET_ARCHIVE.into(), String::new(), Some("Internet Archive".into()));
+    if let Some(site) = original.host_str().and_then(sites::pelo_servidor) {
+        let f = fonte(site.tipo, site.url.into(), String::new(), Some(site.nome.into()));
         consultar(&f, "linux").await?;
         return Ok(f);
     }
@@ -245,62 +244,6 @@ async fn testar_sem_limite(nome: &str, url: &str, chave: &str) -> Result<Fonte, 
         return Err("Esse RSS não tem links de torrent.".into());
     }
     Ok(fonte(Tipo::Rss, original.to_string(), String::new(), feed.titulo))
-}
-
-// ---------------------------------------------------------------- Internet Archive
-
-/// Cada palavra precisa estar no título ou no autor. A busca no texto completo traz itens que
-/// só citam a palavra em algum canto. `None` se não sobrou nenhuma palavra.
-fn url_archive(base: &Url, termo: &str) -> Option<Url> {
-    // Só letras e números, em minúsculas: o resto (e AND, OR, NOT) tem significado na consulta.
-    let palavras: Vec<String> = termo
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|p| !p.is_empty())
-        .take(12)
-        .map(|p| format!("(title:{p} OR creator:{p})"))
-        .collect();
-    if palavras.is_empty() {
-        return None;
-    }
-    let consulta = format!(
-        "{} AND format:\"Archive BitTorrent\" AND NOT access-restricted-item:true",
-        palavras.join(" AND ")
-    );
-    let mut u = base.clone();
-    u.query_pairs_mut().extend_pairs([
-        ("q", consulta.as_str()),
-        ("fl[]", "identifier,title,btih,item_size,publicdate"),
-        ("sort[]", "downloads desc"),
-        ("rows", MAX_ARCHIVE),
-        ("output", "json"),
-    ]);
-    Some(u)
-}
-
-fn ler_archive(json: &str, fonte: &str) -> Result<Vec<Resultado>, String> {
-    let v: Value = serde_json::from_str(json).map_err(|_| "O Internet Archive não respondeu como esperado.")?;
-    let docs = v["response"]["docs"].as_array().ok_or("O Internet Archive não aceitou a busca.")?;
-    Ok(docs
-        .iter()
-        .filter_map(|d| {
-            let id = d["identifier"].as_str()?;
-            let mut link = Url::parse("https://archive.org/download").unwrap();
-            link.path_segments_mut().unwrap().extend([id, &format!("{id}_archive.torrent")]);
-            Some(Resultado {
-                titulo: d["title"].as_str().map(limpar).filter(|t| !t.is_empty()).unwrap_or_else(|| id.into()),
-                fonte: fonte.to_string(),
-                tamanho: d["item_size"].as_u64(),
-                seeds: None,
-                pares: None,
-                data: d["publicdate"].as_str().and_then(ler_data),
-                link: link.into(),
-                hash: d["btih"].as_str().map(str::to_ascii_lowercase),
-                // Não é servidor local: o motor baixa o .torrent, pela VPN se ela for exigida.
-                da_fonte: false,
-            })
-        })
-        .collect())
 }
 
 // ---------------------------------------------------------------- .torrent da fonte
@@ -702,6 +645,8 @@ pub mod tests {
                 (ok, String::new(), ARCHIVE.into())
             }
             "/archive" => (ok, String::new(), r#"{"error":"consulta"}"#.into()),
+            "/lt" if u.query() == Some("q=debian+13") => (ok, String::new(), LINUXTRACKER.into()),
+            "/lt" => (ok, String::new(), "<html><p>Nada encontrado</p></html>".into()),
             "/noticias" => (ok, String::new(), "<rss><channel><item><title>Oi</title><link>http://x/y</link></item></channel></rss>".into()),
             _ => ("404 Not Found", String::new(), "<html>nada".into()),
         }
@@ -731,6 +676,13 @@ pub mod tests {
     const ARCHIVE: &str = r#"{"responseHeader":{"status":0},"response":{"numFound":2,"start":0,"docs":[
 {"btih":"b0db278be3dd1ed38794d809a75158cbf479c0b0","identifier":"debian-12-arm64-utm","item_size":2734892455,"publicdate":"2023-10-21T05:40:13Z","title":"Debian 12 (arm64) for UTM"},
 {"identifier":"outro_item"}]}}"#;
+
+    // Montada com os seletores do Jackett (a.torrent-name, td.seeds, td.leeches, tamanho na 4ª coluna).
+    const LINUXTRACKER: &str = r#"<html><table class="torrent-table"><thead><tr><th>Torrent</th></tr></thead><tbody>
+<tr><td><a class="torrent-name" href="/torrents/3b7cdf4b86f5cc771d99cab9709fddffde34cc04/">debian-13.4.0 &amp; <b>source</b></a></td>
+<td><a href="/c/1">Debian</a></td><td>2026-01-10</td><td class="size"> 3.8 GB </td><td class="num seeds">2</td><td class='leeches'>1</td><td>0</td></tr>
+<tr><td><a href="/torrents/nao-e-hash/" class="torrent-name">estranho</a></td><td></td><td></td><td></td></tr>
+</tbody></table></html>"#;
 
     async fn tudo(f: Fonte, termo: &str) -> Result<Vec<Resultado>, String> {
         let mut out = None;
@@ -800,6 +752,19 @@ pub mod tests {
             if u == "https://archive.org/download/debian-12-arm64-utm/debian-12-arm64-utm_archive.torrent"));
         assert!(tudo(f.clone(), "outra").await.is_err());
         assert!(tudo(f, "?!").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn busca_no_linuxtracker() {
+        let url = format!("{}/lt", servidor().await);
+        let f = Fonte { nome: "LT".into(), tipo: Tipo::LinuxTracker, url, chave: String::new(), ativa: true };
+        let r = tudo(f.clone(), " debian 13 ").await.unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].titulo.as_str(), r[0].seeds, r[0].pares), ("debian-13.4.0 & source", Some(2), Some(1)));
+        assert_eq!(r[0].tamanho, ler_tamanho("3.8 GB"));
+        assert!(matches!(r[0].origem(), Source::Url(u)
+            if u == "https://linuxtracker.org/torrents/3b7cdf4b86f5cc771d99cab9709fddffde34cc04/download/"));
+        assert!(tudo(f, "nada").await.unwrap().is_empty());
     }
 
     #[tokio::test]

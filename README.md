@@ -17,7 +17,7 @@ Mantido por **Jhonatan Vicentini** ([@JhonatanVicentini](https://github.com/Jhon
 - Lista com progresso, velocidade, tempo restante, pares e seeds
 - Pausar, retomar, abrir a pasta (duplo clique no cartão também abre), remover com ou sem apagar os arquivos
 - Menu do botão direito em cada download
-- Busca de torrents nas fontes que você cadastrar (Internet Archive, RSS, Jackett ou Prowlarr)
+- Busca de torrents nas fontes que você cadastrar (Internet Archive, LinuxTracker, RSS, Jackett ou Prowlarr)
 - Filtros (baixando, semeando, concluídos, pausados, com erro) e busca por nome
 - Limite de velocidade de download e upload
 - VPN obrigatória (opcional): torrents só usam o adaptador da VPN e param se ela cair
@@ -37,6 +37,7 @@ cole o endereço, clique em **Adicionar fonte** e o Maré confere se ela respond
 | Fonte | O que colar |
 | --- | --- |
 | [Internet Archive](https://archive.org) | Nada: clique em **+ Internet Archive**. A busca é direta, por título e autor |
+| [LinuxTracker](https://linuxtracker.org) | Nada: clique em **+ LinuxTracker** |
 | [Jackett](https://github.com/Jackett/Jackett) | O link de **Copy Torznab Feed** e a **API Key** |
 | [Prowlarr](https://github.com/Prowlarr/Prowlarr) | O **Torznab Url** do indexador e a chave de Settings → General |
 | RSS com torrents | O endereço do RSS. O Maré filtra as novidades pelo texto buscado |
@@ -139,7 +140,8 @@ de forma portátil, num pendrive).
 | `src/main.rs` | Abre a janela, ícone, argumento da linha de comando |
 | `src/app.rs` | Toda a interface: barras, lista, diálogos, avisos |
 | `src/app/tela_busca.rs` | Tela de busca e diálogo das fontes |
-| `src/busca.rs` | Consulta as fontes (Torznab, RSS e Internet Archive) e lê as respostas |
+| `src/busca.rs` | Consulta as fontes (Torznab, RSS e sites diretos) e lê as respostas |
+| `src/busca/sites.rs` | Sites que o Maré consulta direto |
 | `src/engine.rs` | Ponte com o librqbit (runtime tokio, comandos, estado dos torrents) |
 | `src/mcp.rs` | Servidor MCP (`mare --mcp`), iniciado pelo assistente |
 | `src/controle.rs` | Recebe no app aberto os pedidos que vêm do MCP |

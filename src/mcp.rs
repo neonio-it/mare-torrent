@@ -87,7 +87,7 @@ struct BuscarArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct AdicionarFonteArgs {
-    /// https://archive.org para buscar direto no Internet Archive, um endereço Torznab (Jackett ou Prowlarr) ou o de um RSS com torrents. Num RSS que aceita pesquisa, use {busca} no lugar do texto buscado.
+    /// https://archive.org (Internet Archive) ou https://linuxtracker.org (LinuxTracker) para buscar direto no site, um endereço Torznab (Jackett ou Prowlarr) ou o de um RSS com torrents. Num RSS que aceita pesquisa, use {busca} no lugar do texto buscado.
     url: String,
     /// Chave da API, se a fonte pedir.
     chave: Option<String>,
@@ -182,7 +182,7 @@ impl MareMcp {
     }
 
     #[tool(
-        description = "Confere e cadastra uma fonte de busca no Maré. Use só o Internet Archive ou um endereço que a pessoa passou.",
+        description = "Confere e cadastra uma fonte de busca no Maré. Use só um desses dois sites ou um endereço que a pessoa passou.",
         annotations(title = "Adicionar fonte de busca", read_only_hint = false, destructive_hint = false, open_world_hint = true)
     )]
     async fn adicionar_fonte(&self, Parameters(a): Parameters<AdicionarFonteArgs>) -> Saida {
