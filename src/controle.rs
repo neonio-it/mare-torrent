@@ -6,8 +6,9 @@
 //! abertura ficam em `mcp.json`, na pasta de dados do usuário; sem a senha, nada é atendido.
 
 use std::{
+    collections::VecDeque,
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 
@@ -21,6 +22,7 @@ use tokio::{
 };
 
 use crate::{
+    busca::{self, Fonte},
     engine::{Action, Engine, EngineEvent, EstadoRede, Remote, Resolution, Resolved, Row, Source, Status, Totals},
     settings::{Settings, data_dir},
 };
@@ -29,6 +31,7 @@ use crate::{
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(45);
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REQUEST: u64 = 256 * 1024;
+const MAX_ACHADOS: usize = 1000;
 
 // ---------------------------------------------------------------- pedidos
 
@@ -42,6 +45,10 @@ pub enum Pedido {
     Retomar { hash: String },
     Remover { hash: String },
     Limites { download_kbps: Option<u32>, upload_kbps: Option<u32> },
+    Buscar { termo: String, limite: usize },
+    ListarFontes,
+    AdicionarFonte { nome: String, url: String, chave: String },
+    RemoverFonte { nome: String },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,11 +82,20 @@ struct Preferencias {
     pasta: PathBuf,
     down_kbps: u32,
     up_kbps: u32,
+    fontes: Vec<Fonte>,
+}
+
+/// O que os pedidos compartilham enquanto o MCP está ligado.
+#[derive(Clone, Default)]
+struct Estado {
+    prefs: Arc<RwLock<Preferencias>>,
+    /// Últimos resultados de busca, pelo id. O link fica só aqui porque pode ter a chave da fonte.
+    achados: Arc<Mutex<VecDeque<(String, Source)>>>,
 }
 
 #[derive(Default)]
 pub struct Controle {
-    prefs: Arc<RwLock<Preferencias>>,
+    estado: Estado,
     servidor: Option<(JoinHandle<()>, String)>,
     /// Já tentou ligar e falhou: não insiste a cada quadro.
     falhou: bool,
@@ -92,9 +108,10 @@ impl Controle {
             pasta: s.pasta_downloads.clone(),
             down_kbps: s.limite_download_kbps,
             up_kbps: s.limite_upload_kbps,
+            fontes: s.fontes.clone(),
         };
-        if *self.prefs.read().unwrap() != atual {
-            *self.prefs.write().unwrap() = atual;
+        if *self.estado.prefs.read().unwrap() != atual {
+            *self.estado.prefs.write().unwrap() = atual;
         }
 
         if !s.mcp_ativo {
@@ -126,7 +143,7 @@ impl Controle {
         gravar_endereco(&Endereco { porta, senha: senha.clone() })?;
         let tarefa = engine
             .runtime()
-            .spawn(servir(listener, senha.clone(), engine.remote(), self.prefs.clone()));
+            .spawn(servir(listener, senha.clone(), engine.remote(), self.estado.clone()));
         Ok((tarefa, senha))
     }
 
@@ -159,14 +176,14 @@ fn ler_endereco() -> anyhow::Result<Endereco> {
     Ok(serde_json::from_slice(&std::fs::read(endereco_path())?)?)
 }
 
-async fn servir(listener: TcpListener, senha: String, remote: Remote, prefs: Arc<RwLock<Preferencias>>) {
+async fn servir(listener: TcpListener, senha: String, remote: Remote, estado: Estado) {
     // As conexões ficam neste conjunto para caírem junto quando o MCP é desligado.
     let mut conexoes = JoinSet::new();
     loop {
         tokio::select! {
             nova = listener.accept() => match nova {
                 Ok((stream, _)) => {
-                    conexoes.spawn(atender_conexao(stream, senha.clone(), remote.clone(), prefs.clone()));
+                    conexoes.spawn(atender_conexao(stream, senha.clone(), remote.clone(), estado.clone()));
                 }
                 Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
             },
@@ -175,7 +192,7 @@ async fn servir(listener: TcpListener, senha: String, remote: Remote, prefs: Arc
     }
 }
 
-async fn atender_conexao(mut stream: TcpStream, senha: String, remote: Remote, prefs: Arc<RwLock<Preferencias>>) {
+async fn atender_conexao(mut stream: TcpStream, senha: String, remote: Remote, estado: Estado) {
     let (leitura, mut escrita) = stream.split();
     let mut linha = String::new();
     let mut leitor = BufReader::new(leitura.take(MAX_REQUEST));
@@ -187,7 +204,7 @@ async fn atender_conexao(mut stream: TcpStream, senha: String, remote: Remote, p
     if env.senha != senha {
         return;
     }
-    let resposta = match atender(env.pedido, &remote, &prefs).await {
+    let resposta = match atender(env.pedido, &remote, &estado).await {
         Ok(v) => Resposta::Ok(v),
         Err(e) => Resposta::Erro(e),
     };
@@ -198,7 +215,8 @@ async fn atender_conexao(mut stream: TcpStream, senha: String, remote: Remote, p
     }
 }
 
-async fn atender(pedido: Pedido, remote: &Remote, prefs: &RwLock<Preferencias>) -> Result<Value, String> {
+async fn atender(pedido: Pedido, remote: &Remote, estado: &Estado) -> Result<Value, String> {
+    let prefs = &estado.prefs;
     match pedido {
         Pedido::Listar { filtro, busca } => {
             remote.wait_session().await?;
@@ -210,7 +228,7 @@ async fn atender(pedido: Pedido, remote: &Remote, prefs: &RwLock<Preferencias>) 
             }
             Ok(v)
         }
-        Pedido::VerArquivos { origem } => Ok(match resolver(remote, &origem).await? {
+        Pedido::VerArquivos { origem } => Ok(match resolver(remote, estado, &origem).await? {
             Resolution::Already { name, info_hash } => json!({ "ja_na_lista": true, "nome": name, "hash": info_hash }),
             Resolution::New(r) => json!({
                 "nome": r.name,
@@ -220,7 +238,7 @@ async fn atender(pedido: Pedido, remote: &Remote, prefs: &RwLock<Preferencias>) 
                     .collect::<Vec<_>>(),
             }),
         }),
-        Pedido::Adicionar { origem, arquivos, pausado } => match resolver(remote, &origem).await? {
+        Pedido::Adicionar { origem, arquivos, pausado } => match resolver(remote, estado, &origem).await? {
             Resolution::Already { name, info_hash } => {
                 Ok(json!({ "ja_na_lista": true, "nome": name, "hash": info_hash }))
             }
@@ -259,12 +277,108 @@ async fn atender(pedido: Pedido, remote: &Remote, prefs: &RwLock<Preferencias>) 
             remote.send(EngineEvent::LimitsChanged { down_kbps: down, up_kbps: up });
             Ok(json!({ "limite_download_kbps": down, "limite_upload_kbps": up }))
         }
+        Pedido::Buscar { termo, limite } => buscar(estado, termo, limite).await,
+        Pedido::ListarFontes => {
+            let p = prefs.read().unwrap();
+            Ok(json!({ "fontes": p.fontes.iter().map(fonte_json).collect::<Vec<_>>() }))
+        }
+        Pedido::AdicionarFonte { nome, url, chave } => {
+            let mut fonte = busca::testar(&nome, &url, &chave).await?;
+            {
+                let mut p = prefs.write().unwrap();
+                if let Some(f) = p.fontes.iter().find(|f| f.url == fonte.url) {
+                    return Err(format!("Esse endereço já está cadastrado, com o nome “{}”.", f.nome));
+                }
+                fonte.nome = busca::nome_livre(&fonte.nome, &p.fontes);
+                p.fontes.push(fonte.clone());
+            }
+            let v = fonte_json(&fonte);
+            remote.send(EngineEvent::FonteAdicionada(fonte));
+            Ok(json!({ "adicionada": v }))
+        }
+        Pedido::RemoverFonte { nome } => {
+            let fonte = {
+                let mut p = prefs.write().unwrap();
+                let i = p
+                    .fontes
+                    .iter()
+                    .position(|f| f.nome.eq_ignore_ascii_case(nome.trim()))
+                    .ok_or("Não há fonte com esse nome. Use listar_fontes para ver os nomes.")?;
+                p.fontes.remove(i)
+            };
+            let v = json!({ "removida": fonte.nome });
+            remote.send(EngineEvent::FonteRemovida(fonte));
+            Ok(v)
+        }
     }
 }
 
-async fn resolver(remote: &Remote, origem: &str) -> Result<Resolution, String> {
+/// Sem a chave e sem o endereço completo, que pode conter uma senha.
+fn fonte_json(f: &Fonte) -> Value {
+    json!({ "nome": f.nome, "tipo": f.tipo, "servidor": f.servidor(), "ativa": f.ativa })
+}
+
+async fn buscar(estado: &Estado, termo: String, limite: usize) -> Result<Value, String> {
+    let termo = termo.trim().to_string();
+    if termo.is_empty() {
+        return Err("Diga o que buscar.".into());
+    }
+    let fontes: Vec<Fonte> =
+        estado.prefs.read().unwrap().fontes.iter().filter(|f| f.ativa).cloned().collect();
+    if fontes.is_empty() {
+        return Err("Não há fonte de busca ativa no Maré. A pessoa pode cadastrar uma em Buscar torrents → \
+                    Fontes, ou passar o endereço para você usar em adicionar_fonte."
+            .into());
+    }
+    let mut todos = Vec::new();
+    let mut falhas = Vec::new();
+    busca::buscar(fontes, termo, |fonte, r| match r {
+        Ok(lista) => todos.extend(lista),
+        Err(erro) => falhas.push(json!({ "fonte": fonte, "erro": erro })),
+    })
+    .await;
+
+    let lista = busca::juntar(todos);
+    let mostrados = &lista[..lista.len().min(limite)];
+    {
+        let mut achados = estado.achados.lock().unwrap();
+        for r in mostrados {
+            let id = r.id();
+            achados.retain(|(outro, _)| *outro != id);
+            achados.push_back((id, r.origem()));
+        }
+        let sobra = achados.len().saturating_sub(MAX_ACHADOS);
+        achados.drain(..sobra);
+    }
+    Ok(json!({
+        "total_encontrado": lista.len(),
+        "resultados": mostrados.iter().map(|r| json!({
+            "origem": r.id(),
+            "titulo": r.titulo,
+            "fonte": r.fonte,
+            "tamanho_bytes": r.tamanho,
+            "seeds": r.seeds,
+            "baixando": r.pares,
+            "publicado": r.data,
+        })).collect::<Vec<_>>(),
+        "fontes_com_erro": falhas,
+    }))
+}
+
+async fn resolver(remote: &Remote, estado: &Estado, origem: &str) -> Result<Resolution, String> {
+    if origem.trim().starts_with("resultado:") {
+        let source = estado
+            .achados
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| id == origem.trim())
+            .map(|(_, s)| s.clone())
+            .ok_or("Esse resultado não está mais guardado. Faça a busca de novo.")?;
+        return remote.resolve(source, RESOLVE_TIMEOUT).await;
+    }
     let source = Source::parse(origem)
-        .ok_or("Isso não é um link magnet, um link http(s), um info-hash nem o caminho de um .torrent que existe.")?;
+        .ok_or("Isso não é um id de resultado de busca, um link magnet, um link http(s), um info-hash nem o caminho de um .torrent que existe.")?;
     remote.resolve(source, RESOLVE_TIMEOUT).await
 }
 
@@ -416,6 +530,39 @@ mod tests {
             let pedido = Pedido::Limites { download_kbps: Some(500), upload_kbps: None };
             let v = conversar(stream, Envelope { senha: "certa".into(), pedido }).await.unwrap().unwrap();
             assert_eq!(v, json!({ "limite_download_kbps": 500, "limite_upload_kbps": 0 }));
+        });
+    }
+
+    #[test]
+    fn cadastra_busca_e_nao_mostra_a_chave() {
+        // A busca não depende da VPN; só adicionar o torrent depende.
+        let (rt, porta) = servidor(EstadoRede::SemVpn("ProtonVPN".into()));
+        rt.block_on(async {
+            let pedir = |pedido| async move {
+                let stream = TcpStream::connect(("127.0.0.1", porta)).await.unwrap();
+                conversar(stream, Envelope { senha: "certa".into(), pedido }).await.unwrap()
+            };
+            let buscar = || Pedido::Buscar { termo: "debian".into(), limite: 2 };
+            assert!(pedir(buscar()).await.unwrap_err().contains("fonte"));
+
+            let url = format!("{}/1", busca::tests::servidor().await);
+            let nova = || Pedido::AdicionarFonte { nome: "J".into(), url: url.clone(), chave: "segredo".into() };
+            pedir(nova()).await.unwrap();
+            assert!(pedir(nova()).await.unwrap_err().contains("já está"));
+
+            let v = pedir(buscar()).await.unwrap();
+            assert_eq!(v["total_encontrado"], 3);
+            assert_eq!(v["resultados"].as_array().unwrap().len(), 2);
+            let fontes = pedir(Pedido::ListarFontes).await.unwrap();
+            assert!(!format!("{v}{fontes}").contains("segredo"));
+
+            // O id é reconhecido (para na VPN, não em "faça a busca de novo").
+            let ver = |origem: &str| Pedido::VerArquivos { origem: origem.into() };
+            assert!(pedir(ver(v["resultados"][1]["origem"].as_str().unwrap())).await.unwrap_err().contains("VPN"));
+            assert!(pedir(ver("resultado:0")).await.unwrap_err().contains("busca de novo"));
+
+            pedir(Pedido::RemoverFonte { nome: "j".into() }).await.unwrap();
+            assert!(pedir(buscar()).await.is_err());
         });
     }
 

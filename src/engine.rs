@@ -23,6 +23,7 @@ use librqbit::{
 use tokio::sync::watch;
 
 use crate::{
+    busca::{self, Fonte, Resultado},
     settings::{Settings, data_dir},
     vpn::{self, Adaptador},
 };
@@ -40,6 +41,10 @@ pub enum Source {
     Magnet(String),
     Url(String),
     File(PathBuf),
+    /// Resultado de busca que está no servidor da própria fonte (ver `busca::abrir`).
+    DaFonte { url: String, titulo: String },
+    /// Conteúdo de um .torrent já baixado.
+    Bytes { nome: String, bytes: Vec<u8> },
 }
 
 impl Source {
@@ -80,6 +85,7 @@ impl Source {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            Source::DaFonte { titulo: n, .. } | Source::Bytes { nome: n, .. } => n.clone(),
         }
     }
 }
@@ -124,6 +130,12 @@ pub enum EngineEvent {
     Added { name: String },
     /// Limites trocados por fora da janela (assistente via MCP).
     LimitsChanged { down_kbps: u32, up_kbps: u32 },
+    /// Uma das fontes respondeu à busca `req`.
+    Encontrados { req: u64, fonte: String, result: Result<Vec<Resultado>, String> },
+    FonteTestada { req: u64, result: Result<Fonte, String> },
+    /// Fontes trocadas por fora da janela (assistente via MCP).
+    FonteAdicionada(Fonte),
+    FonteRemovida(Fonte),
     Error(String),
 }
 
@@ -302,6 +314,24 @@ impl Engine {
         if let Some(h) = self.resolving.remove(&req) {
             h.abort();
         }
+    }
+
+    /// Busca nas fontes; cada resposta volta como `Encontrados`.
+    pub fn buscar(&self, req: u64, fontes: Vec<Fonte>, termo: String) -> tokio::task::AbortHandle {
+        let remote = self.remote();
+        let tarefa = self.rt.spawn(busca::buscar(fontes, termo, move |fonte, result| {
+            remote.send(EngineEvent::Encontrados { req, fonte, result });
+        }));
+        tarefa.abort_handle()
+    }
+
+    /// Confere uma fonte nova; a resposta volta como `FonteTestada`.
+    pub fn testar_fonte(&self, req: u64, nome: String, url: String, chave: String) {
+        let remote = self.remote();
+        self.rt.spawn(async move {
+            let result = busca::testar(&nome, &url, &chave).await;
+            remote.send(EngineEvent::FonteTestada { req, result });
+        });
     }
 
     /// Começa o download com os arquivos escolhidos.
@@ -532,6 +562,10 @@ impl Remote {
     /// Busca as informações do torrent (lista de arquivos) sem começar o download.
     pub async fn resolve(&self, source: Source, timeout: Duration) -> Result<Resolution, String> {
         let session = self.wait_session().await?;
+        let source = match source {
+            Source::DaFonte { url, titulo } => busca::abrir(&url, &titulo).await?,
+            outra => outra,
+        };
 
         let mut trackers = Vec::new();
         let add = match &source {
@@ -541,7 +575,8 @@ impl Remote {
                 }
                 AddTorrent::from_url(m.clone())
             }
-            Source::Url(u) => AddTorrent::from_url(u.clone()),
+            Source::Url(u) | Source::DaFonte { url: u, .. } => AddTorrent::from_url(u.clone()),
+            Source::Bytes { bytes, .. } => AddTorrent::from_bytes(bytes.clone()),
             Source::File(p) => match tokio::fs::read(p).await {
                 Ok(b) => AddTorrent::from_bytes(b),
                 Err(e) => return Err(format!("Não consegui ler o arquivo: {e}")),

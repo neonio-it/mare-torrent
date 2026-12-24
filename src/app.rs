@@ -1,5 +1,7 @@
 //! A janela do Maré.
 
+mod tela_busca;
+
 use std::{
     collections::{HashSet, VecDeque},
     path::PathBuf,
@@ -78,6 +80,12 @@ struct Toast {
     until: Instant,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tela {
+    Downloads,
+    Busca,
+}
+
 pub struct MareApp {
     engine: Engine,
     controle: Controle,
@@ -95,6 +103,8 @@ pub struct MareApp {
     /// Torrents incompletos que merecem aviso quando terminarem.
     watching: HashSet<usize>,
 
+    tela: Tela,
+    busca: tela_busca::Busca,
     filter: Filter,
     search: String,
 
@@ -131,6 +141,8 @@ impl MareApp {
             startup_ids: None,
             seen: HashSet::new(),
             watching: HashSet::new(),
+            tela: Tela::Downloads,
+            busca: Default::default(),
             filter: Filter::All,
             search: String::new(),
             add: None,
@@ -209,6 +221,20 @@ impl MareApp {
                     self.settings.limite_upload_kbps = up_kbps;
                     self.save_soon();
                     self.toast(ToastKind::Info, "Limite de velocidade alterado pelo assistente");
+                }
+                EngineEvent::Encontrados { req, fonte, result } => self.busca.chegou(req, fonte, result),
+                EngineEvent::FonteTestada { req, result } => self.fonte_testada(req, result),
+                EngineEvent::FonteAdicionada(f) => {
+                    self.toast(ToastKind::Info, format!("Fonte “{}” adicionada pelo assistente", f.nome));
+                    if !self.settings.fontes.iter().any(|o| o.url == f.url) {
+                        self.settings.fontes.push(f);
+                    }
+                    self.save_soon();
+                }
+                EngineEvent::FonteRemovida(f) => {
+                    self.settings.fontes.retain(|o| o.url != f.url);
+                    self.save_soon();
+                    self.toast(ToastKind::Info, format!("Fonte “{}” removida pelo assistente", f.nome));
                 }
                 EngineEvent::Error(e) => self.toast(ToastKind::Error, e),
             }
@@ -388,12 +414,15 @@ impl MareApp {
                             self.open_add(None);
                         }
                         ui.add_space(4.0);
-                        ui.add(
+                        let filtro = ui.add(
                             TextEdit::singleline(&mut self.search)
-                                .hint_text("🔍  Buscar nos downloads")
+                                .hint_text("🔍  Filtrar meus downloads")
                                 .desired_width(240.0)
                                 .margin(Margin::symmetric(10, 7)),
                         );
+                        if filtro.changed() {
+                            self.tela = Tela::Downloads;
+                        }
                     });
                 });
             });
@@ -419,15 +448,22 @@ impl MareApp {
             .frame(Frame::new().fill(p.panel).inner_margin(Margin::symmetric(10, 14)))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
+                if widgets::nav_item(ui, &p, "🔍", "Buscar torrents", 0, self.tela == Tela::Busca).clicked() {
+                    self.abrir_busca();
+                }
+                ui.add_space(10.0);
+                let na_lista = self.tela == Tela::Downloads;
                 for (f, glyph, label, n) in counts {
-                    if widgets::nav_item(ui, &p, glyph, label, n, self.filter == f).clicked() {
+                    if widgets::nav_item(ui, &p, glyph, label, n, na_lista && self.filter == f).clicked() {
                         self.filter = f;
+                        self.tela = Tela::Downloads;
                     }
                 }
                 if errors > 0
-                    && widgets::nav_item(ui, &p, "⚠", "Com erro", errors, self.filter == Filter::Errors).clicked()
+                    && widgets::nav_item(ui, &p, "⚠", "Com erro", errors, na_lista && self.filter == Filter::Errors).clicked()
                 {
                     self.filter = Filter::Errors;
+                    self.tela = Tela::Downloads;
                 }
 
                 ui.add_space(18.0);
@@ -502,6 +538,10 @@ impl MareApp {
             .frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(20, 16)))
             .show(ui, |ui| {
                 self.banners(ui);
+                if self.tela == Tela::Busca {
+                    self.tela_busca(ui);
+                    return;
+                }
                 if self.rows.is_empty() && matches!(self.engine.rede(), EstadoRede::SemVpn(_)) {
                     ui.add_space(40.0);
                     ui.vertical_centered(|ui| {
@@ -1088,7 +1128,7 @@ impl MareApp {
                 changed |= ui
                     .checkbox(&mut self.settings.mcp_ativo, "Deixar assistentes como o Claude controlarem o Maré")
                     .changed();
-                ui.label(RichText::new("Eles podem ver a lista, adicionar, pausar, retomar, tirar da lista e mudar os limites. Não podem apagar arquivos.").size(12.0).color(p.muted));
+                ui.label(RichText::new("Eles podem ver a lista, adicionar, pausar, retomar, tirar da lista, mudar os limites, buscar torrents e cadastrar fontes. Não podem apagar arquivos.").size(12.0).color(p.muted));
                 if self.settings.mcp_ativo && widgets::secondary(ui, "📋  Copiar configuração do MCP").clicked() {
                     ui.ctx().copy_text(crate::mcp::client_config());
                     copied = true;
@@ -1138,6 +1178,7 @@ impl eframe::App for MareApp {
         self.add_dialog(&ctx);
         self.delete_dialog(&ctx);
         self.settings_dialog(&ctx);
+        self.fontes_dialog(&ctx);
         self.toasts(&ctx);
         self.drop_overlay(&ctx);
 
