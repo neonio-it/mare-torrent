@@ -1,0 +1,66 @@
+# Confere cada PR no Windows. Na main, se a versão do Cargo.toml ainda não foi publicada,
+# publica uma Release com o Mare.exe: é de lá que o Maré instalado se atualiza.
+name: Versão
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: versao-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  testar:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+
+  compilar:
+    runs-on: windows-latest
+    outputs:
+      versao: ${{ steps.versao.outputs.versao }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked
+      - id: versao
+        name: Conferir a versão que o executável informa
+        shell: bash
+        run: |
+          versao=$(./target/release/mare.exe --versao | tr -d '\r\n')
+          grep -qx "version = \"$versao\"" Cargo.toml
+          echo "versao=$versao" >> "$GITHUB_OUTPUT"
+          mkdir saida && cp target/release/mare.exe saida/Mare.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mare
+          path: saida/Mare.exe
+
+  publicar:
+    if: github.event_name == 'push'
+    needs: [testar, compilar]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.compilar.outputs.versao }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Mare
+      - name: Publicar, se a versão for nova
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "$TAG já foi publicada: aumente a versão no Cargo.toml para publicar outra."
+            exit 0
+          fi
+          gh release create "$TAG" Mare.exe --target "$GITHUB_SHA" --title "Maré ${TAG#v}" --generate-notes

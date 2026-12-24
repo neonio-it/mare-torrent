@@ -5,6 +5,7 @@ mod tela_busca;
 use std::{
     collections::{HashSet, VecDeque},
     path::PathBuf,
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -13,9 +14,15 @@ use eframe::egui::{
     Sense, Stroke, TextEdit, Ui, vec2,
 };
 
+use raw_window_handle::HasWindowHandle;
+
 use crate::{
+    atualizacao::{Atualizador, Estado as Atualizacao},
+    bandeja::{Bandeja, Comando},
     controle::Controle,
     engine::{Engine, EngineEvent, EstadoRede, Resolved, Row, Source, Status, Totals, magnet_hash},
+    instalacao,
+    instancia::{Aviso, Instancia},
     settings::{Settings, Tema},
     theme::{self, Palette, semibold},
     util,
@@ -122,13 +129,41 @@ pub struct MareApp {
     save_at: Option<Instant>,
     /// Adaptadores mostrados nas configurações, relidos de tempos em tempos.
     adaptadores: (Instant, Vec<Adaptador>),
+
+    /// Segura a trava de "um Maré por vez" enquanto o app viver.
+    _instancia: Option<Instancia>,
+    avisos: Option<mpsc::Receiver<Aviso>>,
+    bandeja: Option<Bandeja>,
+    /// Quando tentar de novo criar o ícone: ao iniciar o Windows, a barra pode ainda não existir.
+    bandeja_em: Instant,
+    atualizador: Atualizador,
+    instalado: bool,
+    inicia_com_windows: bool,
+    oculta: bool,
+    /// O próximo fechamento da janela encerra o app de verdade.
+    saindo: bool,
+    /// A versão nova já está no lugar desta.
+    trocada: bool,
+    /// A janela acabou de nascer escondida; ver `disfarcar`.
+    nascendo: bool,
 }
 
 impl MareApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<Source>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial: Option<Source>,
+        instancia: Option<Instancia>,
+        escondido: bool,
+    ) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         let settings = Settings::load();
         let engine = Engine::start(cc.egui_ctx.clone(), &settings);
+        let avisos = instancia.as_ref().and_then(|i| i.atender(cc.egui_ctx.clone()).ok());
+        let atualizador = Atualizador::iniciar(engine.runtime(), cc.egui_ctx.clone(), settings.atualizar_sozinho);
+        let escondido = escondido && initial.is_none();
+        if escondido {
+            disfarcar(cc, true);
+        }
         let mut app = Self {
             engine,
             controle: Controle::default(),
@@ -157,6 +192,17 @@ impl MareApp {
             was_focused: false,
             save_at: None,
             adaptadores: (Instant::now(), vpn::listar()),
+            _instancia: instancia,
+            avisos,
+            bandeja: None,
+            bandeja_em: Instant::now(),
+            atualizador,
+            instalado: instalacao::instalado(),
+            inicia_com_windows: instalacao::inicia_com_windows(),
+            oculta: escondido,
+            saindo: false,
+            trocada: false,
+            nascendo: escondido,
         };
         if let Some(src) = initial {
             app.queue.push_back(src);
@@ -287,18 +333,137 @@ impl MareApp {
     fn on_finished(&mut self, r: &Row) {
         self.toast(ToastKind::Success, format!("Concluído: {}", r.name));
         if self.settings.notificar {
-            let name = r.name.clone();
-            std::thread::spawn(move || {
-                let _ = notify_rust::Notification::new()
-                    .summary("Download concluído")
-                    .body(&name)
-                    .appname("Maré")
-                    .show();
-            });
+            notificar("Download concluído", &r.name);
         }
         if !self.settings.semear_depois && r.status == Status::Seeding {
             self.engine.pause(r.id);
         }
+    }
+
+    // ------------------------------------------------------------ segundo plano
+
+    fn mostrar(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        self.oculta = false;
+        self.nascendo = false;
+        disfarcar(frame, false);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn sair(&mut self, ctx: &egui::Context) {
+        self.saindo = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn segundo_plano(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.bandeja.is_none() && cfg!(windows) && Instant::now() >= self.bandeja_em {
+            self.bandeja = Bandeja::criar(ctx).ok();
+            self.bandeja_em = Instant::now() + Duration::from_secs(5);
+        }
+        for c in self.bandeja.as_ref().map(Bandeja::comandos).unwrap_or_default() {
+            match c {
+                Comando::Abrir => self.mostrar(ctx, frame),
+                Comando::Sair => self.sair(ctx),
+            }
+        }
+        let avisos: Vec<Aviso> = self.avisos.iter().flat_map(|rx| rx.try_iter()).collect();
+        for a in avisos {
+            match a {
+                Aviso::Abrir(pedido) => {
+                    self.mostrar(ctx, frame);
+                    match pedido.map(|p| Source::parse(&p)) {
+                        Some(Some(src)) => self.queue.push_back(src),
+                        Some(None) => self.toast(ToastKind::Error, "Isso não é um link magnet nem um .torrent."),
+                        None => {}
+                    }
+                }
+                Aviso::Sair => self.sair(ctx),
+            }
+        }
+
+        let fechar = ctx.input(|i| i.viewport().close_requested());
+        if fechar && !self.saindo && self.settings.segundo_plano && self.bandeja.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.oculta = true;
+            if !self.settings.avisou_segundo_plano {
+                self.settings.avisou_segundo_plano = true;
+                self.save_soon();
+                notificar("O Maré continua rodando", "Para abrir ou sair, use o ícone perto do relógio.");
+            }
+        }
+
+        // Com a janela fechada ninguém está usando: é a hora de trocar de versão.
+        if self.oculta && !self.saindo && self.add.is_none() && matches!(self.atualizador.estado(), Atualizacao::Pronta(_)) {
+            self.atualizar(ctx);
+        }
+    }
+
+    /// Troca para a versão já baixada e reabre do mesmo jeito (com ou sem janela).
+    fn atualizar(&mut self, ctx: &egui::Context) {
+        match instalacao::aplicar_nova().and_then(|_| instalacao::abrir_instalado(self.oculta)) {
+            Ok(()) => {
+                self.trocada = true;
+                self.sair(ctx);
+            }
+            Err(e) => self.atualizador.falhou(format!("{e:#}")),
+        }
+    }
+
+    fn instalar(&mut self, ctx: &egui::Context) {
+        match instalacao::instalar().and_then(|_| instalacao::abrir_instalado(false)) {
+            Ok(()) => self.sair(ctx),
+            Err(e) => self.toast(ToastKind::Error, format!("Não deu para instalar: {e:#}")),
+        }
+    }
+
+    fn opcoes_do_programa(&mut self, ui: &mut Ui) -> bool {
+        let p = self.pal;
+        let ctx = ui.ctx().clone();
+        let nota = |t: String| RichText::new(t).size(12.0).color(p.muted);
+        let mut changed = false;
+        widgets::section(ui, &p, "PROGRAMA");
+        changed |= ui.checkbox(&mut self.settings.segundo_plano, "Continuar rodando ao fechar a janela").changed();
+        ui.label(nota("O Maré fica no ícone perto do relógio. Para encerrar, clique nele com o botão direito e em Sair.".into()));
+        if !self.instalado {
+            if widgets::secondary(ui, "Instalar neste computador").clicked() {
+                self.instalar(&ctx);
+            }
+            ui.label(nota("Põe o Maré no menu Iniciar, abre junto com o Windows e passa a se atualizar sozinho. Não pede administrador e mantém tudo que está aqui.".into()));
+            return changed;
+        }
+        let mut inicio = self.inicia_com_windows;
+        if ui.checkbox(&mut inicio, "Abrir junto com o Windows, sem mostrar a janela").changed() {
+            match instalacao::definir_inicio(inicio) {
+                Ok(()) => self.inicia_com_windows = inicio,
+                Err(e) => self.toast(ToastKind::Error, format!("Não deu para mudar: {e:#}")),
+            }
+        }
+        if ui.checkbox(&mut self.settings.atualizar_sozinho, "Atualizar sozinho").changed() {
+            self.atualizador.definir_automatico(self.settings.atualizar_sozinho);
+            changed = true;
+        }
+        let estado = self.atualizador.estado();
+        ui.horizontal_wrapped(|ui| {
+            let ocupado = matches!(estado, Atualizacao::Procurando | Atualizacao::Baixando(_));
+            if let Atualizacao::Pronta(_) = estado {
+                if widgets::secondary(ui, "Atualizar agora").clicked() {
+                    self.atualizar(&ctx);
+                }
+            } else if ui.add_enabled_ui(!ocupado, |ui| widgets::secondary(ui, "Procurar atualização").clicked()).inner {
+                self.atualizador.procurar_agora();
+            }
+            ui.label(nota(match estado {
+                Atualizacao::Parado => format!("Versão {}", env!("CARGO_PKG_VERSION")),
+                Atualizacao::Procurando => "Procurando…".into(),
+                Atualizacao::Baixando(v) => format!("Baixando a versão {v}…"),
+                Atualizacao::EmDia => format!("Versão {}, a mais nova", env!("CARGO_PKG_VERSION")),
+                Atualizacao::Pronta(v) => format!("A versão {v} está pronta"),
+                Atualizacao::Falhou(e) => format!("Versão {}. Não deu para atualizar: {e}", env!("CARGO_PKG_VERSION")),
+            }));
+        });
+        changed
     }
 
     // ------------------------------------------------------------ entrada
@@ -611,6 +776,27 @@ impl MareApp {
                     );
                 });
             ui.add_space(10.0);
+        }
+        if let Atualizacao::Pronta(v) = self.atualizador.estado() {
+            let mut agora = false;
+            Frame::new()
+                .fill(p.accent_soft)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(14, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Maré {v} está pronto")).font(semibold(14.0)).color(p.text));
+                        ui.label(RichText::new("Entra sozinho quando você fechar a janela.").color(p.muted));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            agora = widgets::primary(ui, &p, "Atualizar agora").clicked();
+                        });
+                    });
+                });
+            ui.add_space(10.0);
+            if agora {
+                self.atualizar(&ui.ctx().clone());
+            }
         }
         let mut accept = None;
         let mut dismiss = false;
@@ -1075,6 +1261,9 @@ impl MareApp {
                 changed |= ui.checkbox(&mut self.settings.notificar, "Avisar no Windows quando um download terminar").changed();
 
                 ui.add_space(8.0);
+                changed |= self.opcoes_do_programa(ui);
+
+                ui.add_space(8.0);
                 widgets::section(ui, &p, "APARÊNCIA");
                 ui.horizontal(|ui| {
                     for (t, label) in [(Tema::Escuro, "Escuro"), (Tema::Claro, "Claro"), (Tema::Sistema, "Igual ao Windows")] {
@@ -1157,14 +1346,37 @@ impl MareApp {
 }
 
 impl eframe::App for MareApp {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.update_theme(&ctx);
+    /// Roda também com a janela escondida ou minimizada.
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.segundo_plano(ctx, frame);
         self.handle_events();
         if let Some(erro) = self.controle.sincronizar(&self.engine, &self.settings) {
             self.toast(ToastKind::Error, erro);
         }
         self.refresh();
+        if let Some(at) = self.save_at
+            && Instant::now() >= at
+        {
+            self.settings.save();
+            self.save_at = None;
+        }
+        ctx.request_repaint_after(Duration::from_millis(if self.oculta { 1000 } else { 500 }));
+    }
+
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.update_theme(&ctx);
+        if self.oculta {
+            // O eframe mostra a janela depois do primeiro quadro; aqui ela volta a se esconder.
+            if self.nascendo {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                if ctx.cumulative_pass_nr() > 1 {
+                    disfarcar(frame, false);
+                    self.nascendo = false;
+                }
+            }
+            return;
+        }
         self.handle_input(&ctx);
         if self.add.is_none()
             && let Some(next) = self.queue.pop_front()
@@ -1183,24 +1395,49 @@ impl eframe::App for MareApp {
         self.fontes_dialog(&ctx);
         self.toasts(&ctx);
         self.drop_overlay(&ctx);
-
-        if let Some(at) = self.save_at
-            && Instant::now() >= at
-        {
-            self.settings.save();
-            self.save_at = None;
-        }
-        ctx.request_repaint_after(Duration::from_millis(500));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.settings.save();
         self.controle.parar();
         self.engine.shutdown();
+        // Uma versão pronta que ainda não entrou passa a valer na próxima abertura.
+        if !self.trocada && matches!(self.atualizador.estado(), Atualizacao::Pronta(_)) {
+            let _ = instalacao::aplicar_nova();
+        }
     }
 }
 
 // ---------------------------------------------------------------- auxiliares
+
+fn notificar(titulo: &str, texto: &str) {
+    let (titulo, texto) = (titulo.to_owned(), texto.to_owned());
+    std::thread::spawn(move || {
+        let _ = notify_rust::Notification::new().summary(&titulo).body(&texto).appname("Maré").show();
+    });
+}
+
+/// Tira a janela da tela sem escondê-la. Ao abrir em segundo plano, evita que ela pisque no
+/// primeiro quadro, que o eframe sempre mostra.
+fn disfarcar(janela: &impl HasWindowHandle, sim: bool) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::RawWindowHandle;
+        use windows::Win32::{
+            Foundation::HWND,
+            Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute},
+        };
+        if let Ok(RawWindowHandle::Win32(h)) = janela.window_handle().map(|h| h.as_raw()) {
+            let valor = i32::from(sim);
+            // SAFETY: a janela está viva e `valor` é o BOOL que o DWMWA_CLOAK espera.
+            unsafe {
+                let _ = DwmSetWindowAttribute(HWND(h.hwnd.get() as _), DWMWA_CLOAK, (&raw const valor).cast(), 4);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (janela, sim);
+}
 
 enum FilesAction {
     Cancel,
