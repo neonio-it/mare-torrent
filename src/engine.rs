@@ -486,7 +486,17 @@ impl Supervisor {
         let limits = *self.limits.read().unwrap();
         // Tenta a porta escolhida; se estiver ocupada, deixa o sistema escolher uma.
         let nova = |port| {
-            Session::new_with_opts(self.downloads.clone(), session_options(port, limits, adaptador))
+            #[allow(unused_mut)]
+            let mut opts = session_options(port, limits, adaptador);
+            // O firewall do Windows pergunta uma vez por executável, e cada versão dos testes é
+            // um executável novo: lá, os testes não abrem portas para a rede.
+            #[cfg(all(test, windows))]
+            {
+                opts.listen = None;
+                opts.dht = None;
+                opts.disable_local_service_discovery = true;
+            }
+            Session::new_with_opts(self.downloads.clone(), opts)
         };
         let mut result = nova(self.port).await;
         if result.is_err() && self.port != 0 {
