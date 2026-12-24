@@ -432,6 +432,7 @@ fn listar(rows: &[Row], t: Totals, p: &Preferencias, filtro: Option<&str>, busca
                 "falta_segundos": r.eta_secs,
                 "pares": r.peers,
                 "seeds": r.seeds,
+                "aviso": aviso(r),
                 "pasta": r.folder,
             })
         })
@@ -448,6 +449,15 @@ fn listar(rows: &[Row], t: Totals, p: &Preferencias, filtro: Option<&str>, busca
             "limite_upload_kbps": p.up_kbps,
             "pasta_downloads": p.pasta,
         },
+    })
+}
+
+/// Explica um download que não anda, em vez de só dizer "baixando".
+fn aviso(r: &Row) -> Option<&'static str> {
+    (r.status == Status::Downloading && r.peers == 0 && r.down_bps < 1.0).then_some(if r.do_site {
+        "Nenhum par agora; tentando baixar direto do site."
+    } else {
+        "Nenhum par agora: pode não haver ninguém compartilhando."
     })
 }
 

@@ -169,6 +169,8 @@ pub struct Row {
     pub open_path: PathBuf,
     pub folder: PathBuf,
     pub info_hash: String,
+    /// O torrent também pode ser baixado direto de um site (webseed).
+    pub do_site: bool,
 }
 
 impl Row {
@@ -841,6 +843,7 @@ fn make_row(id: usize, h: &Arc<ManagedTorrent>) -> Row {
         open_path,
         folder,
         info_hash: h.info_hash().as_string(),
+        do_site: h.with_metadata(|m| !m.webseeds.is_empty()).unwrap_or(false),
     }
 }
 
@@ -896,6 +899,127 @@ mod tests {
             peers: Vec::new(),
             trackers: Vec::new(),
         }
+    }
+
+    fn sha1(dados: &[u8]) -> Vec<u8> {
+        use sha1::{Digest, Sha1};
+        Sha1::digest(dados).to_vec()
+    }
+
+    /// Um site com os arquivos do torrent, que aceita pedir só um trecho. Anota os pedidos.
+    async fn site(arquivos: HashMap<&'static str, Vec<u8>>, pedidos: Arc<std::sync::Mutex<Vec<String>>>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}/download/", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let (arquivos, pedidos) = (arquivos.clone(), pedidos.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0; 8192];
+                    let n = s.read(&mut buf).await.unwrap();
+                    let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                    let caminho = req.split(' ').nth(1).unwrap().to_string();
+                    pedidos.lock().unwrap().push(caminho.clone());
+                    let faixa = req.split("range: bytes=").nth(1).unwrap().lines().next().unwrap();
+                    let (de, ate) = faixa.trim().split_once('-').unwrap();
+                    let (status, corpo) = match arquivos.get(caminho.as_str()) {
+                        Some(a) => ("206 Partial Content", a[de.parse().unwrap()..=ate.parse().unwrap()].to_vec()),
+                        None => ("404 Not Found", Vec::new()),
+                    };
+                    let topo = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", corpo.len());
+                    let _ = s.write_all(&[topo.into_bytes(), corpo].concat()).await;
+                });
+            }
+        });
+        base
+    }
+
+    /// Como no Internet Archive: ninguém semeando, e o próprio site tem os arquivos.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn baixa_direto_do_site() {
+        const PARTE: usize = 32768;
+        let a: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let b: Vec<u8> = (0..70_000u32).map(|i| (i % 241) as u8).collect();
+        let tudo = [a.clone(), b.clone()].concat();
+        let mut trocado = b.clone();
+        *trocado.last_mut().unwrap() ^= 1;
+
+        let pedidos = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let certo = HashMap::from([("/download/item/a%20b.bin", a.clone()), ("/download/item/sub/b.bin", b.clone())]);
+        // Outro site em que o segundo arquivo mudou depois que o torrent foi feito.
+        let mudou = HashMap::from([("/download/item/a%20b.bin", a.clone()), ("/download/item/sub/b.bin", trocado)]);
+        let certo = site(certo, pedidos.clone()).await;
+        let mudou = site(mudou, pedidos.clone()).await;
+
+        let torrent = |url: &str| {
+            let hashes: Vec<u8> = tudo.chunks(PARTE).flat_map(sha1).collect();
+            let mut t = b"d4:infod5:filesld6:lengthi100000e4:pathl7:a b.bineed6:lengthi70000e4:pathl3:sub5:b.bineee4:name4:item12:piece lengthi32768e6:pieces".to_vec();
+            t.extend(format!("{}:", hashes.len()).bytes());
+            t.extend(hashes);
+            t.extend(format!("e8:url-listl{}:{url}ee", url.len()).bytes());
+            t
+        };
+        let dir = std::env::temp_dir().join(format!("mare-site-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sessao = Session::new_with_opts(
+            dir.clone(),
+            SessionOptions { dht: None, listen: None, disable_local_service_discovery: true, ..Default::default() },
+        )
+        .await
+        .unwrap();
+        let adicionar = async |url: &str, pasta: &str| {
+            let opts = AddTorrentOptions {
+                output_folder: Some(dir.join(pasta).to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            sessao.add_torrent(AddTorrent::from_bytes(torrent(url)), Some(opts)).await.unwrap().into_handle().unwrap()
+        };
+
+        let h = adicionar(&certo, "certo").await;
+        tokio::time::timeout(Duration::from_secs(20), h.wait_until_completed()).await.expect("não baixou").unwrap();
+        assert_eq!(std::fs::read(dir.join("certo/a b.bin")).unwrap(), a);
+        assert_eq!(std::fs::read(dir.join("certo/sub/b.bin")).unwrap(), b);
+        assert!(make_row(0, &h).do_site);
+        sessao.delete(TorrentIdOrHash::Hash(h.info_hash()), false).await.unwrap();
+
+        // O que não confere não é gravado nem pedido para sempre; o resto baixa.
+        pedidos.lock().unwrap().clear();
+        let h = adicionar(&mudou, "mudou").await;
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        let st = h.stats();
+        assert!(!st.finished);
+        assert_eq!(st.progress_bytes, (5 * PARTE) as u64);
+        let antes = pedidos.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(pedidos.lock().unwrap().len(), antes);
+
+        sessao.stop().await;
+
+        // Preso ao adaptador da VPN, o pedido não sai por fora dele: o site local, que só a
+        // interface de loopback alcança, não pode receber nada.
+        #[cfg(target_os = "linux")]
+        if let Some(a) = vpn::listar().into_iter().next() {
+            let opts = SessionOptions {
+                dht: None,
+                listen: None,
+                disable_local_service_discovery: true,
+                bind_device_name: Some(a.nome),
+                ipv4_only: true,
+                ..Default::default()
+            };
+            let sessao = Session::new_with_opts(dir.clone(), opts).await.unwrap();
+            pedidos.lock().unwrap().clear();
+            let opts = AddTorrentOptions {
+                output_folder: Some(dir.join("vpn").to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            sessao.add_torrent(AddTorrent::from_bytes(torrent(&certo)), Some(opts)).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert!(pedidos.lock().unwrap().is_empty());
+            sessao.stop().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -19,6 +19,7 @@ Mantido por **Jhonatan Vicentini** ([@JhonatanVicentini](https://github.com/Jhon
 - Menu do botão direito em cada download
 - Busca de torrents nas fontes que você cadastrar (Internet Archive, LinuxTracker, RSS, Jackett ou Prowlarr)
 - Filtros (baixando, semeando, concluídos, pausados, com erro) e busca por nome
+- Baixa direto do site quando o torrent permite (webseed), como nos do Internet Archive
 - Limite de velocidade de download e upload
 - VPN obrigatória (opcional): torrents só usam o adaptador da VPN e param se ela cair
 - Aviso do Windows quando um download termina
@@ -53,8 +54,8 @@ O Maré não traz uma VPN: ele usa a que você já tem (WireGuard, OpenVPN ou o 
 1. Conecte a VPN.
 2. Em **Configurações → VPN**, escolha o adaptador dela.
 
-A partir daí, baixar e semear passam só por esse adaptador: conexões com os pares, DHT e
-trackers. Se a VPN cair, o motor para, e volta sozinho quando ela reconectar. Se ela já
+A partir daí, baixar e semear passam só por esse adaptador: conexões com os pares, DHT,
+trackers e o download direto de sites. Se a VPN cair, o motor para, e volta sozinho quando ela reconectar. Se ela já
 estiver desligada quando o Maré abrir, nada sai até ela conectar.
 
 - Com a VPN, o Maré usa só IPv4 e desliga o UPnP e a busca de pares na rede local.
