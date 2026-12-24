@@ -7,7 +7,7 @@ use tokio::task::AbortHandle;
 
 use super::{MareApp, Tela, ToastKind, dialog_frame};
 use crate::{
-    busca::{self, Fonte, Resultado},
+    busca::{self, Fonte, Resultado, sites::SITES},
     engine::Source,
     theme::semibold,
     util, widgets,
@@ -127,7 +127,7 @@ impl MareApp {
 
         if !tem_fonte {
             let (titulo, texto) = if self.settings.fontes.is_empty() {
-                ("Adicione uma fonte para buscar", "O Maré procura só nos sites que você cadastrar: Jackett, Prowlarr ou um RSS com torrents.")
+                ("Adicione uma fonte para buscar", "O Maré procura só onde você escolher: Internet Archive, LinuxTracker, um RSS com torrents, Jackett ou Prowlarr.")
             } else {
                 ("Todas as fontes estão desligadas", "Ligue pelo menos uma para buscar.")
             };
@@ -197,6 +197,7 @@ impl MareApp {
         let mut fechar = false;
         let mut mudou = false;
         let mut testar = false;
+        let mut pronto = None;
         let mut remover = None;
         let modal = egui::Modal::new(Id::unique("fontes")).frame(dialog_frame(&p)).show(ctx, |ui| {
             ui.set_width(520.0);
@@ -205,7 +206,7 @@ impl MareApp {
             if self.settings.fontes.is_empty() {
                 ui.label(RichText::new("Nenhuma fonte ainda.").color(p.muted));
             }
-            let altura = (ctx.content_rect().height() - 420.0).max(80.0);
+            let altura = (ctx.content_rect().height() - 490.0).max(80.0);
             ScrollArea::vertical().max_height(altura).auto_shrink([false, true]).show(ui, |ui| {
                 for (i, f) in self.settings.fontes.iter_mut().enumerate() {
                     egui::Sides::new().truncate().show(
@@ -228,6 +229,23 @@ impl MareApp {
                     );
                 }
             });
+
+            // Sites que o Maré consulta direto: basta um clique.
+            let faltam: Vec<_> =
+                SITES.iter().filter(|s| !self.settings.fontes.iter().any(|f| f.tipo == s.tipo)).collect();
+            if !faltam.is_empty() {
+                ui.add_space(8.0);
+                widgets::section(ui, &p, "SITES PRONTOS");
+                ui.add_enabled_ui(dlg.testando.is_none(), |ui| {
+                    ui.horizontal(|ui| {
+                        for s in faltam {
+                            if widgets::secondary(ui, &format!("+  {}", s.nome)).on_hover_text(s.descricao).clicked() {
+                                pronto = Some(s.url);
+                            }
+                        }
+                    });
+                });
+            }
 
             ui.add_space(8.0);
             widgets::section(ui, &p, "ADICIONAR FONTE");
@@ -291,6 +309,13 @@ impl MareApp {
                 dlg.testando = Some(req);
                 self.engine.testar_fonte(req, dlg.nome.clone(), dlg.url.clone(), dlg.chave.clone());
             }
+        }
+        if let Some(url) = pronto {
+            let req = self.next_req;
+            self.next_req += 1;
+            dlg.erro = None;
+            dlg.testando = Some(req);
+            self.engine.testar_fonte(req, String::new(), url.into(), String::new());
         }
         if !fechar && !modal.should_close() {
             self.busca.fontes = Some(dlg);

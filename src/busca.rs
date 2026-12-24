@@ -1,7 +1,7 @@
 //! Busca de torrents nas fontes que a pessoa cadastrou.
 //!
-//! Dois tipos de fonte: Torznab (o formato do Jackett e do Prowlarr, que buscam em vários
-//! sites) e RSS com torrents. O Maré não traz nenhuma fonte pronta.
+//! Tipos de fonte: Torznab (o formato do Jackett e do Prowlarr, que buscam em vários sites),
+//! RSS com torrents e sites que o Maré sabe consultar direto (`sites.rs`). Nenhuma vem ligada: é a pessoa que adiciona.
 //!
 //! As consultas saem pela rede normal, mesmo com a VPN exigida: o Jackett costuma estar neste
 //! computador ou na rede local, onde o adaptador da VPN não chega. Pelo mesmo motivo, um
@@ -21,6 +21,8 @@ use tokio::task::JoinSet;
 
 use crate::engine::{Source, magnet_hash};
 
+pub mod sites;
+
 /// Vários clientes MCP desistem em 60 segundos; uma fonte lenta não pode segurar as outras.
 const TEMPO_BUSCA: Duration = Duration::from_secs(40);
 const TEMPO_TESTE: Duration = Duration::from_secs(15);
@@ -33,6 +35,8 @@ pub const MARCA_BUSCA: &str = "{busca}";
 pub enum Tipo {
     Torznab,
     Rss,
+    InternetArchive,
+    LinuxTracker,
 }
 
 impl Tipo {
@@ -40,6 +44,7 @@ impl Tipo {
         match self {
             Tipo::Torznab => "Torznab",
             Tipo::Rss => "RSS",
+            Tipo::InternetArchive | Tipo::LinuxTracker => "Busca direta",
         }
     }
 }
@@ -159,10 +164,28 @@ pub async fn buscar(fontes: Vec<Fonte>, termo: String, mut chegou: impl FnMut(St
 
 async fn consultar(f: &Fonte, termo: &str) -> Result<Vec<Resultado>, String> {
     let cliente = cliente(Policy::default())?;
+    if let Some(site) = sites::SITES.iter().find(|s| s.tipo == f.tipo) {
+        let Some(url) = (site.montar)(&endereco(&f.url)?, termo) else { return Ok(Vec::new()) };
+        let (status, corpo) = pegar(&cliente, url.clone()).await?;
+        let mut lista = (site.ler)(&corpo, &f.nome).map_err(|e| explicar(status, e))?;
+        let por_pagina = lista.len();
+        for n in 2..=site.paginas {
+            // Uma página que veio mais curta é a última.
+            if por_pagina == 0 || lista.len() < por_pagina * (n as usize - 1) {
+                break;
+            }
+            let mut outra = url.clone();
+            outra.query_pairs_mut().append_pair("page", &n.to_string());
+            // Se uma página falhar, vale o que já chegou.
+            let Ok((_, corpo)) = pegar(&cliente, outra).await else { break };
+            lista.extend((site.ler)(&corpo, &f.nome).unwrap_or_default());
+        }
+        return Ok(lista);
+    }
     let modelo = f.url.contains(MARCA_BUSCA);
     let url = match f.tipo {
         Tipo::Torznab => torznab(&endereco(&f.url)?, &f.chave, &[("t", "search"), ("q", termo)]),
-        Tipo::Rss => endereco(&com_termo(&f.url, termo))?,
+        _ => endereco(&com_termo(&f.url, termo))?,
     };
     let base = url.clone();
     let (status, corpo) = pegar(&cliente, url).await?;
@@ -205,6 +228,12 @@ async fn testar_sem_limite(nome: &str, url: &str, chave: &str) -> Result<Fonte, 
     }
 
     let original = endereco(texto)?;
+    // Qualquer endereço do site serve: a consulta é sempre a mesma.
+    if let Some(site) = original.host_str().and_then(sites::pelo_servidor) {
+        let f = fonte(site.tipo, site.url.into(), String::new(), Some(site.nome.into()));
+        consultar(&f, "linux").await?;
+        return Ok(f);
+    }
     let (limpa, chave_da_url) = separar_chave(&original);
     let chave = if chave.trim().is_empty() { chave_da_url } else { chave.trim().to_string() };
 
@@ -547,7 +576,7 @@ fn ler_tamanho(t: &str) -> Option<u64> {
     Some((n * vezes) as u64).filter(|n| *n > 0)
 }
 
-/// "Tue, 22 Dec 2026 10:00:00 +0000" ou "2026-12-22T10:00:00Z" viram "22/12/2026".
+/// "Tue, 22 Dec 2026 10:00:00 +0000", "Dec 22, 2026" ou "2026-12-22T10:00:00Z" viram "22/12/2026".
 fn ler_data(t: &str) -> Option<String> {
     const MESES: [&str; 12] =
         ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
@@ -556,9 +585,14 @@ fn ler_data(t: &str) -> Option<String> {
         let (ano, mes, dia) = (p.next()??, p.next()??, p.next()??);
         (dia, mes, ano)
     } else {
-        let mut p = t.split_once(',').map_or(t, |(_, r)| r).split_whitespace();
-        let dia = p.next()?.parse().ok()?;
-        let mes = p.next()?.to_ascii_lowercase();
+        let mut p = t.split([',', ' ']).filter(|p| !p.is_empty()).skip_while(|p| {
+            let p = p.to_ascii_lowercase();
+            p.parse::<u32>().is_err() && !MESES.iter().any(|m| p.starts_with(m))
+        });
+        let (a, b) = (p.next()?, p.next()?);
+        // O mês vem antes ou depois do dia.
+        let (dia, mes) = if let Ok(dia) = a.parse() { (dia, b) } else { (b.parse().ok()?, a) };
+        let mes = mes.to_ascii_lowercase();
         let mes = MESES.iter().position(|m| mes.starts_with(m))? as u32 + 1;
         (dia, mes, p.next()?.parse().ok()?)
     };
@@ -625,6 +659,15 @@ pub mod tests {
             "/rss" => (ok, String::new(), RSS.into()),
             // Como o Academic Torrents: <infohash> em minúsculas e o link é a página do torrent.
             "/academico" => (ok, String::new(), format!("<rss><channel><title>AT</title><item><title>enwiki</title><infohash>{H1}</infohash><guid>https://x.org/details/{H1}</guid><link>https://x.org/details/{H1}</link><size>27131096080</size></item></channel></rss>")),
+            "/archive" if q["q"].starts_with("(title:debian OR creator:debian) AND (title:not OR creator:not) AND format:") => {
+                (ok, String::new(), ARCHIVE.into())
+            }
+            "/archive" => (ok, String::new(), r#"{"error":"consulta"}"#.into()),
+            "/lt" if u.query() == Some("q=debian+13") => (ok, String::new(), LINUXTRACKER.into()),
+            "/lt" if u.query() == Some("q=debian+13&page=2") => {
+                (ok, String::new(), LINUXTRACKER.replace("3b7cdf4b", "aaaaaaaa").replace("13.4.0", "13.3.0"))
+            }
+            "/lt" => (ok, String::new(), "<html><p>Nada encontrado</p></html>".into()),
             "/noticias" => (ok, String::new(), "<rss><channel><item><title>Oi</title><link>http://x/y</link></item></channel></rss>".into()),
             _ => ("404 Not Found", String::new(), "<html>nada".into()),
         }
@@ -649,6 +692,18 @@ pub mod tests {
 <item><title>Debian 13 netinst</title><link>/debian.torrent</link><nyaa:size>1.5 GiB</nyaa:size><nyaa:seeders>7</nyaa:seeders></item>
 <item><title>Fedora 44</title><link>https://exemplo.org/fedora.torrent</link></item>
 </channel></rss>"#;
+
+    // Resposta real do site, com menos itens; o segundo sem título e sem hash.
+    const ARCHIVE: &str = r#"{"responseHeader":{"status":0},"response":{"numFound":2,"start":0,"docs":[
+{"btih":"b0db278be3dd1ed38794d809a75158cbf479c0b0","identifier":"debian-12-arm64-utm","item_size":2734892455,"publicdate":"2023-10-21T05:40:13Z","title":"Debian 12 (arm64) for UTM"},
+{"identifier":"outro_item"}]}}"#;
+
+    // Montada com os seletores do Jackett (a.torrent-name, td.seeds, td.leeches, tamanho na 4ª coluna).
+    const LINUXTRACKER: &str = r#"<html><table class="torrent-table"><thead><tr><th>Torrent</th></tr></thead><tbody>
+<tr><td><a class="torrent-name" href="/torrents/3b7cdf4b86f5cc771d99cab9709fddffde34cc04/">debian-13.4.0 &amp; <b>source</b></a></td>
+<td><a href="/c/1">Debian</a></td><td class="muted-cell">Dec 24, 2026</td><td class="size"> 3.8 GB </td><td class="num seeds">2</td><td class='leeches'>1</td><td>0</td></tr>
+<tr><td><a href="/torrents/nao-e-hash/" class="torrent-name">estranho</a></td><td></td><td></td><td></td></tr>
+</tbody></table></html>"#;
 
     async fn tudo(f: Fonte, termo: &str) -> Result<Vec<Resultado>, String> {
         let mut out = None;
@@ -708,6 +763,33 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn busca_no_internet_archive() {
+        let url = format!("{}/archive", servidor().await);
+        let f = Fonte { nome: "IA".into(), tipo: Tipo::InternetArchive, url, chave: String::new(), ativa: true };
+        let r = tudo(f.clone(), "Debian: NOT \"").await.unwrap();
+        assert_eq!((r[0].titulo.as_str(), r[0].tamanho), ("Debian 12 (arm64) for UTM", Some(2734892455)));
+        assert_eq!((r[0].data.as_deref(), r[1].titulo.as_str()), (Some("21/10/2023"), "outro_item"));
+        assert!(matches!(r[0].origem(), Source::Url(u)
+            if u == "https://archive.org/download/debian-12-arm64-utm/debian-12-arm64-utm_archive.torrent"));
+        assert!(tudo(f.clone(), "outra").await.is_err());
+        assert!(tudo(f, "?!").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn busca_no_linuxtracker() {
+        let url = format!("{}/lt", servidor().await);
+        let f = Fonte { nome: "LT".into(), tipo: Tipo::LinuxTracker, url, chave: String::new(), ativa: true };
+        let r = tudo(f.clone(), " debian 13 ").await.unwrap();
+        assert_eq!((r.len(), r[1].titulo.as_str()), (2, "debian-13.3.0 & source"));
+        assert_eq!((r[0].titulo.as_str(), r[0].seeds, r[0].pares), ("debian-13.4.0 & source", Some(2), Some(1)));
+        assert_eq!(r[0].tamanho, ler_tamanho("3.8 GB"));
+        assert_eq!(r[0].data.as_deref(), Some("24/12/2026"));
+        assert!(matches!(r[0].origem(), Source::Url(u)
+            if u == "https://linuxtracker.org/torrents/3b7cdf4b86f5cc771d99cab9709fddffde34cc04/download/"));
+        assert!(tudo(f, "nada").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn rss_so_com_o_hash() {
         let base = servidor().await;
         let f = testar("", &format!("{base}/academico"), "").await.unwrap();
@@ -750,6 +832,8 @@ pub mod tests {
     fn formatos_de_fora() {
         assert_eq!(com_termo("http://x/?q={busca}", "a&b ç"), "http://x/?q=a%26b%20%C3%A7");
         assert_eq!(ler_data("2026-12-02T10:00:00Z").as_deref(), Some("02/12/2026"));
+        assert_eq!(ler_data("Tue, 22 Dec 2026 10:00:00 +0000").as_deref(), Some("22/12/2026"));
+        assert_eq!(ler_data("Jan 5, 2026").as_deref(), Some("05/01/2026"));
         assert_eq!(ler_data("ontem"), None);
         assert_eq!(ler_data("éééééééé"), None);
         assert_eq!(ler_tamanho("0"), None);

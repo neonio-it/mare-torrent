@@ -140,6 +140,8 @@ pub struct TorrentMetadata {
     pub torrent_bytes: Bytes,
     pub info_bytes: Bytes,
     pub file_infos: FileInfos,
+    /// Maré: servers that offer the same files over HTTP (BEP 19).
+    pub webseeds: Vec<url::Url>,
 }
 
 impl TorrentMetadata {
@@ -162,6 +164,7 @@ impl TorrentMetadata {
             .collect::<anyhow::Result<Vec<FileInfo>>>()?;
 
         Ok(Self {
+            webseeds: live::webseed::parse_url_list(&torrent_bytes),
             info,
             torrent_bytes,
             info_bytes,

@@ -739,6 +739,8 @@ impl MareApp {
                         ui.label(m(format!("⬆ {}", util::speed(r.up_bps))));
                         if let Some(eta) = r.eta_secs {
                             ui.label(m(format!("falta {}", util::duration(eta))));
+                        } else if r.peers == 0 && r.do_site {
+                            ui.label(m("baixando direto do site…".into()));
                         } else if r.peers == 0 {
                             ui.label(m("procurando pares…".into()));
                         }
