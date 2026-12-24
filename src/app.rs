@@ -144,8 +144,6 @@ pub struct MareApp {
     saindo: bool,
     /// A versão nova já está no lugar desta.
     trocada: bool,
-    /// A janela acabou de nascer escondida; ver `disfarcar`.
-    nascendo: bool,
 }
 
 impl MareApp {
@@ -202,7 +200,6 @@ impl MareApp {
             oculta: escondido,
             saindo: false,
             trocada: false,
-            nascendo: escondido,
         };
         if let Some(src) = initial {
             app.queue.push_back(src);
@@ -344,7 +341,6 @@ impl MareApp {
 
     fn mostrar(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         self.oculta = false;
-        self.nascendo = false;
         disfarcar(frame, false);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -385,7 +381,7 @@ impl MareApp {
         let fechar = ctx.input(|i| i.viewport().close_requested());
         if fechar && !self.saindo && self.settings.segundo_plano && self.bandeja.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            esconder(ctx);
             self.oculta = true;
             if !self.settings.avisou_segundo_plano {
                 self.settings.avisou_segundo_plano = true;
@@ -1363,18 +1359,12 @@ impl eframe::App for MareApp {
         ctx.request_repaint_after(Duration::from_millis(if self.oculta { 1000 } else { 500 }));
     }
 
-    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.update_theme(&ctx);
         if self.oculta {
-            // O eframe mostra a janela depois do primeiro quadro; aqui ela volta a se esconder.
-            if self.nascendo {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                if ctx.cumulative_pass_nr() > 1 {
-                    disfarcar(frame, false);
-                    self.nascendo = false;
-                }
-            }
+            // Ao nascer em segundo plano: o eframe mostra a janela depois do primeiro quadro.
+            esconder(&ctx);
             return;
         }
         self.handle_input(&ctx);
@@ -1415,6 +1405,13 @@ fn notificar(titulo: &str, texto: &str) {
     std::thread::spawn(move || {
         let _ = notify_rust::Notification::new().summary(&titulo).body(&texto).appname("Maré").show();
     });
+}
+
+/// Minimiza antes de esconder porque o eframe só para de desenhar com a janela minimizada; só
+/// escondida, ela gastaria CPU à toa, dez vezes por segundo.
+fn esconder(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
 }
 
 /// Tira a janela da tela sem escondê-la. Ao abrir em segundo plano, evita que ela pisque no

@@ -48,8 +48,8 @@ pub fn instalar() -> anyhow::Result<PathBuf> {
         std::fs::copy(std::env::current_exe()?, &novo).context("não deu para copiar o Maré")?;
         trocar(&novo, &alvo)?;
     }
-    registrar()?;
     definir_inicio(true)?;
+    registrar()?;
     Ok(alvo)
 }
 
