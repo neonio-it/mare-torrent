@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::busca::Fonte;
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum Tema {
     Escuro,
@@ -27,6 +29,8 @@ pub struct Settings {
     pub vpn_adaptador: Option<String>,
     /// Deixa assistentes de IA controlarem o Maré pelo MCP.
     pub mcp_ativo: bool,
+    /// Onde a busca de torrents procura. Começa vazio.
+    pub fontes: Vec<Fonte>,
 }
 
 impl Default for Settings {
@@ -43,6 +47,7 @@ impl Default for Settings {
             porta: 6891,
             vpn_adaptador: None,
             mcp_ativo: false,
+            fontes: Vec::new(),
         }
     }
 }

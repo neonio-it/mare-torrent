@@ -17,6 +17,7 @@ Mantido por **Jhonatan Vicentini** ([@JhonatanVicentini](https://github.com/Jhon
 - Lista com progresso, velocidade, tempo restante, pares e seeds
 - Pausar, retomar, abrir a pasta (duplo clique no cartão também abre), remover com ou sem apagar os arquivos
 - Menu do botão direito em cada download
+- Busca de torrents nas fontes que você cadastrar (Jackett, Prowlarr ou RSS)
 - Filtros (baixando, semeando, concluídos, pausados, com erro) e busca por nome
 - Limite de velocidade de download e upload
 - VPN obrigatória (opcional): torrents só usam o adaptador da VPN e param se ela cair
@@ -27,6 +28,21 @@ Mantido por **Jhonatan Vicentini** ([@JhonatanVicentini](https://github.com/Jhon
 
 Use o Maré para baixar o que você tem direito de baixar: distribuições Linux, conteúdo
 em domínio público ou com licença livre, seus próprios arquivos.
+
+## Buscar torrents
+
+O Maré não traz nenhuma fonte pronta: ele procura só onde você mandar. Em **Buscar torrents → Fontes**,
+cole o endereço, clique em **Adicionar fonte** e o Maré confere se ela responde e descobre o tipo.
+
+| Fonte | O que colar |
+| --- | --- |
+| [Jackett](https://github.com/Jackett/Jackett) | O link de **Copy Torznab Feed** e a **API Key** |
+| [Prowlarr](https://github.com/Prowlarr/Prowlarr) | O **Torznab Url** do indexador e a chave de Settings → General |
+| RSS com torrents | O endereço do RSS. O Maré filtra as novidades pelo texto buscado |
+| RSS que aceita pesquisa | O endereço com `{busca}` no lugar do texto: `https://site/rss?q={busca}` |
+
+A busca consulta todas as fontes ligadas ao mesmo tempo, junta os repetidos e mostra primeiro o que
+tem mais seeds. As chaves ficam em `%APPDATA%\Mare\config.json`, sem criptografia.
 
 ## Usar com VPN
 
@@ -41,6 +57,8 @@ estiver desligada quando o Maré abrir, nada sai até ela conectar.
 
 - Com a VPN, o Maré usa só IPv4 e desliga o UPnP e a busca de pares na rede local.
 - Os nomes dos trackers são resolvidos pelo DNS do Windows. A maioria das VPNs cuida disso.
+- A busca não passa pela VPN: as fontes veem o seu IP normal, na pesquisa e ao entregar um
+  `.torrent` que esteja no servidor delas.
 - Para receber conexões de fora ao semear, a VPN precisa oferecer redirecionamento de porta.
 
 ## Baixar
@@ -68,6 +86,10 @@ esse magnet pausado" ou "o que está baixando?" a um assistente que rode no mesm
 | `retomar_torrent` | Retoma; se já terminou, volta a semear |
 | `remover_da_lista` | Tira da lista e mantém os arquivos |
 | `definir_limites` | Muda os limites de velocidade |
+| `buscar_torrents` | Busca nas fontes cadastradas; o resultado serve para `adicionar_torrent` |
+| `listar_fontes` | Mostra as fontes, sem as chaves |
+| `adicionar_fonte` | Confere e cadastra uma fonte |
+| `remover_fonte` | Tira uma fonte |
 
 O assistente não apaga nem sobrescreve arquivos e não escolhe outra pasta. O `Mare.exe --mcp` que ele
 inicia só repassa os pedidos para o Maré aberto, por uma conexão que não sai do computador
@@ -115,6 +137,8 @@ de forma portátil, num pendrive).
 | --- | --- |
 | `src/main.rs` | Abre a janela, ícone, argumento da linha de comando |
 | `src/app.rs` | Toda a interface: barras, lista, diálogos, avisos |
+| `src/app/tela_busca.rs` | Tela de busca e diálogo das fontes |
+| `src/busca.rs` | Consulta as fontes (Torznab e RSS) e lê as respostas |
 | `src/engine.rs` | Ponte com o librqbit (runtime tokio, comandos, estado dos torrents) |
 | `src/mcp.rs` | Servidor MCP (`mare --mcp`), iniciado pelo assistente |
 | `src/controle.rs` | Recebe no app aberto os pedidos que vêm do MCP |
