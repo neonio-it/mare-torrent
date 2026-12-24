@@ -166,8 +166,21 @@ async fn consultar(f: &Fonte, termo: &str) -> Result<Vec<Resultado>, String> {
     let cliente = cliente(Policy::default())?;
     if let Some(site) = sites::SITES.iter().find(|s| s.tipo == f.tipo) {
         let Some(url) = (site.montar)(&endereco(&f.url)?, termo) else { return Ok(Vec::new()) };
-        let (status, corpo) = pegar(&cliente, url).await?;
-        return (site.ler)(&corpo, &f.nome).map_err(|e| explicar(status, e));
+        let (status, corpo) = pegar(&cliente, url.clone()).await?;
+        let mut lista = (site.ler)(&corpo, &f.nome).map_err(|e| explicar(status, e))?;
+        let por_pagina = lista.len();
+        for n in 2..=site.paginas {
+            // Uma página que veio mais curta é a última.
+            if por_pagina == 0 || lista.len() < por_pagina * (n as usize - 1) {
+                break;
+            }
+            let mut outra = url.clone();
+            outra.query_pairs_mut().append_pair("page", &n.to_string());
+            // Se uma página falhar, vale o que já chegou.
+            let Ok((_, corpo)) = pegar(&cliente, outra).await else { break };
+            lista.extend((site.ler)(&corpo, &f.nome).unwrap_or_default());
+        }
+        return Ok(lista);
     }
     let modelo = f.url.contains(MARCA_BUSCA);
     let url = match f.tipo {
@@ -646,6 +659,9 @@ pub mod tests {
             }
             "/archive" => (ok, String::new(), r#"{"error":"consulta"}"#.into()),
             "/lt" if u.query() == Some("q=debian+13") => (ok, String::new(), LINUXTRACKER.into()),
+            "/lt" if u.query() == Some("q=debian+13&page=2") => {
+                (ok, String::new(), LINUXTRACKER.replace("3b7cdf4b", "aaaaaaaa").replace("13.4.0", "13.3.0"))
+            }
             "/lt" => (ok, String::new(), "<html><p>Nada encontrado</p></html>".into()),
             "/noticias" => (ok, String::new(), "<rss><channel><item><title>Oi</title><link>http://x/y</link></item></channel></rss>".into()),
             _ => ("404 Not Found", String::new(), "<html>nada".into()),
@@ -759,7 +775,7 @@ pub mod tests {
         let url = format!("{}/lt", servidor().await);
         let f = Fonte { nome: "LT".into(), tipo: Tipo::LinuxTracker, url, chave: String::new(), ativa: true };
         let r = tudo(f.clone(), " debian 13 ").await.unwrap();
-        assert_eq!(r.len(), 1);
+        assert_eq!((r.len(), r[1].titulo.as_str()), (2, "debian-13.3.0 & source"));
         assert_eq!((r[0].titulo.as_str(), r[0].seeds, r[0].pares), ("debian-13.4.0 & source", Some(2), Some(1)));
         assert_eq!(r[0].tamanho, ler_tamanho("3.8 GB"));
         assert!(matches!(r[0].origem(), Source::Url(u)

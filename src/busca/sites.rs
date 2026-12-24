@@ -11,6 +11,8 @@ pub struct Site {
     pub nome: &'static str,
     pub descricao: &'static str,
     pub url: &'static str,
+    /// Quantas páginas ler no máximo; a página N é pedida com `&page=N`.
+    pub paginas: u8,
     /// Endereço da consulta. `None` se o texto não tem nada que dê para buscar.
     pub montar: fn(&Url, &str) -> Option<Url>,
     pub ler: fn(&str, &str) -> Result<Vec<Resultado>, String>,
@@ -22,6 +24,7 @@ pub const SITES: [Site; 2] = [
         nome: "Internet Archive",
         descricao: "Livros, filmes, shows e programas antigos",
         url: "https://archive.org/advancedsearch.php",
+        paginas: 1,
         montar: url_archive,
         ler: ler_archive,
     },
@@ -30,6 +33,7 @@ pub const SITES: [Site; 2] = [
         nome: "LinuxTracker",
         descricao: "Distribuições Linux",
         url: "https://linuxtracker.org/torrents/",
+        paginas: 4,
         montar: url_linuxtracker,
         ler: ler_linuxtracker,
     },
