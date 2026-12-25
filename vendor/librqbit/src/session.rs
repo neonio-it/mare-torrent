@@ -119,6 +119,8 @@ pub struct Session {
     dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
     pub(crate) reqwest_client: reqwest::Client,
+    /// Maré: same as above, but can't be led to the local network by a torrent.
+    pub(crate) webseed_client: reqwest::Client,
     udp_tracker_client: UdpTrackerClient,
     disable_trackers: bool,
 
@@ -161,6 +163,9 @@ fn is_bare_info_hash(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Maré: the largest .torrent accepted from a link.
+const MAX_TORRENT_FILE: usize = 64 * 1024 * 1024;
+
 async fn torrent_from_url(
     reqwest_client: &reqwest::Client,
     url: &str,
@@ -173,11 +178,10 @@ async fn torrent_from_url(
     if !response.status().is_success() {
         bail!("GET {} returned {}", url, response.status())
     }
-    let b = response
-        .bytes()
+    let b = tracker_comms::read_limited(response, MAX_TORRENT_FILE)
         .await
         .with_context(|| format!("error reading response body from {url}"))?;
-    torrent_from_bytes(b).context("error decoding torrent")
+    torrent_from_bytes(b.into()).context("error decoding torrent")
 }
 
 fn compute_only_files_regex<ByteBuf: AsRef<[u8]>>(
@@ -730,7 +734,7 @@ impl Session {
                 .client_name_and_version
                 .unwrap_or_else(|| crate::client_name_and_version().to_owned());
 
-            let reqwest_client = {
+            let http_client = |webseed: bool| {
                 let builder = if let Some(proxy_url) = proxy_url {
                     let proxy = reqwest::Proxy::all(proxy_url)
                         .context("error creating socks5 proxy for HTTP")?;
@@ -760,11 +764,23 @@ impl Session {
                     b
                 };
 
+                let builder = if webseed {
+                    crate::torrent_state::live::webseed::keep_out_of_local_network(
+                        builder,
+                        bind_device
+                            .clone()
+                            .filter(|_| opts.bind_device_resolver.is_some()),
+                    )
+                } else {
+                    builder
+                };
                 builder
                     .user_agent(&client_name_and_version)
                     .build()
-                    .context("error building HTTP(S) client")?
+                    .context("error building HTTP(S) client")
             };
+            let reqwest_client = http_client(false)?;
+            let webseed_client = http_client(true)?;
 
             let stream_connector = Arc::new(
                 StreamConnector::new(StreamConnectorArgs {
@@ -835,6 +851,7 @@ impl Session {
                 listen_addr: listen_result.as_ref().map(|l| l.addr),
                 default_storage_factory: opts.default_storage_factory,
                 reqwest_client,
+                webseed_client,
                 connector: stream_connector,
                 root_span: opts.root_span,
                 stats: Arc::new(SessionStats::new()),

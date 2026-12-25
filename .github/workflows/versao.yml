@@ -15,6 +15,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # O Mare.exe leva dentro dele o que viria do VCRUNTIME140.dll (crt-static) e só importa DLLs da
+  # pasta do sistema (LOAD_LIBRARY_SEARCH_SYSTEM32), nunca uma que esteja ao lado dele.
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static -C link-arg=/DEPENDENTLOADFLAG:0x800
 
 jobs:
   testar:
@@ -36,6 +39,7 @@ jobs:
         run: |
           versao=$(./target/release/mare.exe --versao | tr -d '\r\n')
           grep -qx "version = \"$versao\"" Cargo.toml
+          if grep -qai vcruntime140 target/release/mare.exe; then echo "depende do VCRUNTIME140.dll"; exit 1; fi
           echo "versao=$versao" >> "$GITHUB_OUTPUT"
           mkdir saida && cp target/release/mare.exe saida/Mare.exe
       - uses: actions/upload-artifact@v4

@@ -16,6 +16,17 @@ use crate::storage::{StorageFactory, TorrentStorage};
 
 use super::opened_file::OpenedFile;
 
+/// Maré: the "Mark of the Web", so that Windows warns before running a downloaded program.
+/// File systems without alternate streams (FAT, some network drives) just don't get it.
+#[cfg(windows)]
+fn mark_from_internet(path: &Path) {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    if let Err(e) = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n") {
+        warn!("could not mark {path:?} as downloaded: {e:#}");
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct FilesystemStorageFactory {}
 
@@ -138,6 +149,8 @@ impl TorrentStorage for FilesystemStorage {
                 continue;
             };
             std::fs::create_dir_all(full_path.parent().context("bug: no parent")?)?;
+            #[cfg(windows)]
+            let is_new = !full_path.exists();
             let f = if shared.options.allow_overwrite {
                 OpenOptions::new()
                     .create(true)
@@ -160,6 +173,10 @@ impl TorrentStorage for FilesystemStorage {
                     })?;
                 OpenOptions::new().read(true).write(true).open(&full_path)?
             };
+            #[cfg(windows)]
+            if is_new {
+                mark_from_internet(&full_path);
+            }
             files.push(OpenedFile::new(full_path.clone(), f));
         }
 

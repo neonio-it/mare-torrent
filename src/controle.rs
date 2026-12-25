@@ -386,9 +386,23 @@ async fn resolver(remote: &Remote, estado: &Estado, origem: &str) -> Result<Reso
             .ok_or("Esse resultado não está mais guardado. Faça a busca de novo.")?;
         return remote.resolve(source, RESOLVE_TIMEOUT).await;
     }
+    // Só de conferir se o arquivo existe, o Windows já se identificaria para o outro computador.
+    // Quem escolhe o endereço aqui é o assistente, que pode ter sido enganado por um texto.
+    if caminho_de_rede(origem) {
+        return Err("Por segurança, o assistente não abre arquivos de outro computador da rede. A pessoa pode \
+                    adicionar esse .torrent pela janela do Maré."
+            .into());
+    }
     let source = Source::parse(origem)
         .ok_or("Isso não é um id de resultado de busca, um link magnet, um link http(s), um info-hash nem o caminho de um .torrent que existe.")?;
     remote.resolve(source, RESOLVE_TIMEOUT).await
+}
+
+/// `\\\\servidor\\pasta`, com qualquer mistura de barras. Ignora as mesmas bordas que `Source::parse`.
+fn caminho_de_rede(origem: &str) -> bool {
+    let barra = |c| matches!(c, '/' | '\\');
+    let mut c = origem.trim_start_matches(|c: char| c.is_whitespace() || c == '"').chars();
+    c.next().is_some_and(barra) && c.next().is_some_and(barra)
 }
 
 /// Marca só os arquivos pedidos pelo índice.
@@ -529,6 +543,16 @@ mod tests {
         let porta = listener.local_addr().unwrap().port();
         rt.spawn(servir(listener, "certa".into(), Remote::sem_sessao(rede), Default::default()));
         (rt, porta)
+    }
+
+    #[test]
+    fn assistente_nao_abre_caminho_de_rede() {
+        for c in [r"\\servidor\a.torrent", "//servidor/a.torrent", r#" "\/servidor\a.torrent""#, r"\\?\UNC\s\a.torrent"] {
+            assert!(caminho_de_rede(c), "{c}");
+        }
+        for c in [r"C:\a.torrent", "/tmp/a.torrent", "https://a.b/c.torrent", "magnet:?xt=urn:btih:a", ""] {
+            assert!(!caminho_de_rede(c), "{c}");
+        }
     }
 
     #[test]
