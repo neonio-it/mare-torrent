@@ -103,6 +103,7 @@ enum UdpTrackerResolveResult {
 }
 
 async fn udp_tracker_to_socket_addrs(
+    client: &UdpTrackerClient,
     host: url::Host<&str>,
     port: u16,
 ) -> anyhow::Result<UdpTrackerResolveResult> {
@@ -112,7 +113,8 @@ async fn udp_tracker_to_socket_addrs(
 
             let mut v4: Option<SocketAddrV4> = None;
             let mut v6: Option<SocketAddrV6> = None;
-            for addr in tokio::net::lookup_host((name, port))
+            for addr in client
+                .lookup_host(name, port)
                 .await
                 .with_context(|| format!("error looking up hostname {name}"))?
             {
@@ -341,7 +343,7 @@ impl TrackerComms {
 
             // This should retry forever until the addrs are resolved.
             let addrs = (async || {
-                udp_tracker_to_socket_addrs(host.clone(), port)
+                udp_tracker_to_socket_addrs(&client, host.clone(), port)
                     .instrument(trace_span!("resolve", ?host))
                     .await
                     .or_else(|err| prev_addrs.ok_or(err))

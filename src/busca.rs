@@ -3,10 +3,10 @@
 //! Tipos de fonte: Torznab (o formato do Jackett e do Prowlarr, que buscam em vários sites),
 //! RSS com torrents e sites que o Maré sabe consultar direto (`sites.rs`). Nenhuma vem ligada: é a pessoa que adiciona.
 //!
-//! As consultas saem pela rede normal, mesmo com a VPN exigida: o Jackett costuma estar neste
-//! computador ou na rede local, onde o adaptador da VPN não chega. Pelo mesmo motivo, um
-//! `.torrent` que está na própria fonte é baixado aqui; de qualquer outro endereço quem baixa
-//! é o motor, que respeita a VPN.
+//! Com a VPN exigida, as consultas à internet saem por ela. O Jackett costuma estar neste
+//! computador ou na rede local, onde o adaptador da VPN não chega: essas fontes são consultadas
+//! direto (ver `rede::Saida`). Pelo mesmo motivo, um `.torrent` que está na própria fonte é
+//! baixado aqui; de qualquer outro endereço quem baixa é o motor.
 
 use std::{
     collections::HashMap,
@@ -14,12 +14,15 @@ use std::{
     time::Duration,
 };
 
-use reqwest::{Client, StatusCode, Url, header::LOCATION, redirect::Policy};
+use reqwest::{Client, ClientBuilder, StatusCode, Url, header::LOCATION, redirect::Policy};
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
-use crate::engine::{Source, magnet_hash};
+use crate::{
+    engine::{Source, magnet_hash},
+    rede::Saida,
+};
 
 pub mod sites;
 
@@ -144,12 +147,17 @@ pub fn nome_livre(nome: &str, fontes: &[Fonte]) -> String {
 // ---------------------------------------------------------------- busca
 
 /// Busca em todas as fontes ao mesmo tempo e entrega a resposta de cada uma quando chega.
-pub async fn buscar(fontes: Vec<Fonte>, termo: String, mut chegou: impl FnMut(String, Result<Vec<Resultado>, String>)) {
+pub async fn buscar(
+    fontes: Vec<Fonte>,
+    termo: String,
+    saida: Saida,
+    mut chegou: impl FnMut(String, Result<Vec<Resultado>, String>),
+) {
     let mut tarefas = JoinSet::new();
     for f in fontes {
-        let termo = termo.clone();
+        let (termo, saida) = (termo.clone(), saida.clone());
         tarefas.spawn(async move {
-            let r = tokio::time::timeout(TEMPO_BUSCA, consultar(&f, &termo))
+            let r = tokio::time::timeout(TEMPO_BUSCA, consultar(&f, &termo, &saida))
                 .await
                 .unwrap_or_else(|_| Err("Demorou demais para responder.".into()));
             (f.nome, r)
@@ -162,8 +170,8 @@ pub async fn buscar(fontes: Vec<Fonte>, termo: String, mut chegou: impl FnMut(St
     }
 }
 
-async fn consultar(f: &Fonte, termo: &str) -> Result<Vec<Resultado>, String> {
-    let cliente = cliente(Policy::default())?;
+async fn consultar(f: &Fonte, termo: &str, saida: &Saida) -> Result<Vec<Resultado>, String> {
+    let cliente = cliente(saida, &endereco(&com_termo(&f.url, termo))?)?;
     if let Some(site) = sites::SITES.iter().find(|s| s.tipo == f.tipo) {
         let Some(url) = (site.montar)(&endereco(&f.url)?, termo) else { return Ok(Vec::new()) };
         let (status, corpo) = pegar(&cliente, url.clone()).await?;
@@ -202,15 +210,15 @@ async fn consultar(f: &Fonte, termo: &str) -> Result<Vec<Resultado>, String> {
 }
 
 /// Confere um endereço, descobre o tipo e devolve a fonte pronta para salvar.
-pub async fn testar(nome: &str, url: &str, chave: &str) -> Result<Fonte, String> {
-    tokio::time::timeout(TEMPO_TESTE * 2, testar_sem_limite(nome, url, chave))
+pub async fn testar(nome: &str, url: &str, chave: &str, saida: &Saida) -> Result<Fonte, String> {
+    tokio::time::timeout(TEMPO_TESTE * 2, testar_sem_limite(nome, url, chave, saida))
         .await
         .unwrap_or_else(|_| Err("A fonte demorou demais para responder.".into()))
 }
 
-async fn testar_sem_limite(nome: &str, url: &str, chave: &str) -> Result<Fonte, String> {
-    let cliente = cliente(Policy::default())?;
+async fn testar_sem_limite(nome: &str, url: &str, chave: &str, saida: &Saida) -> Result<Fonte, String> {
     let texto = url.trim();
+    let cliente = cliente(saida, &endereco(&com_termo(texto, "linux"))?)?;
     let fonte = |tipo, url: String, chave: String, titulo: Option<String>| {
         let mut f = Fonte { nome: nome.trim().to_string(), tipo, url, chave, ativa: true };
         if f.nome.is_empty() {
@@ -231,7 +239,7 @@ async fn testar_sem_limite(nome: &str, url: &str, chave: &str) -> Result<Fonte, 
     // Qualquer endereço do site serve: a consulta é sempre a mesma.
     if let Some(site) = original.host_str().and_then(sites::pelo_servidor) {
         let f = fonte(site.tipo, site.url.into(), String::new(), Some(site.nome.into()));
-        consultar(&f, "linux").await?;
+        consultar(&f, "linux", saida).await?;
         return Ok(f);
     }
     let (limpa, chave_da_url) = separar_chave(&original);
@@ -263,9 +271,9 @@ async fn testar_sem_limite(nome: &str, url: &str, chave: &str) -> Result<Fonte, 
 
 /// Segue o link de um resultado que está no servidor da própria fonte. O Jackett e o Prowlarr
 /// respondem com o `.torrent` ou com um redirecionamento, muitas vezes para um magnet.
-pub async fn abrir(url: &str, titulo: &str) -> Result<Source, String> {
-    let cliente = cliente(Policy::none())?;
+pub async fn abrir(url: &str, titulo: &str, saida: &Saida) -> Result<Source, String> {
     let inicio = endereco(url)?;
+    let cliente = montar(saida.para(&inicio)?.redirect(Policy::none()))?;
     let mut atual = inicio.clone();
     for _ in 0..6 {
         let resp = cliente.get(atual.clone()).timeout(TEMPO_TESTE).send().await.map_err(erro_http)?;
@@ -303,11 +311,14 @@ pub async fn abrir(url: &str, titulo: &str) -> Result<Source, String> {
 
 // ---------------------------------------------------------------- http
 
-fn cliente(redirecionar: Policy) -> Result<Client, String> {
-    Client::builder()
-        .user_agent(concat!("Mare/", env!("CARGO_PKG_VERSION")))
+fn cliente(saida: &Saida, destino: &Url) -> Result<Client, String> {
+    montar(saida.para(destino)?)
+}
+
+fn montar(cliente: ClientBuilder) -> Result<Client, String> {
+    cliente
+        .user_agent(librqbit::client_name_and_version())
         .connect_timeout(Duration::from_secs(10))
-        .redirect(redirecionar)
         .build()
         .map_err(erro_http)
 }
@@ -707,7 +718,7 @@ pub mod tests {
 
     async fn tudo(f: Fonte, termo: &str) -> Result<Vec<Resultado>, String> {
         let mut out = None;
-        buscar(vec![f], termo.into(), |_, r| out = Some(r)).await;
+        buscar(vec![f], termo.into(), Saida::Livre, |_, r| out = Some(r)).await;
         out.unwrap()
     }
 
@@ -715,16 +726,16 @@ pub mod tests {
     async fn cadastra_e_busca_em_torznab() {
         let base = servidor().await;
         // Como o Prowlarr mostra: sem "/api" e com a chave à parte.
-        let f = testar("", &format!("{base}/1/"), "segredo").await.unwrap();
+        let f = testar("", &format!("{base}/1/"), "segredo", &Saida::Livre).await.unwrap();
         assert_eq!((f.nome.as_str(), f.tipo, f.url.as_str()), ("Jackett", Tipo::Torznab, format!("{base}/1/api").as_str()));
         // Endereço completo colado: a chave sai dele.
-        let g = testar("Meu", &format!("{base}/1/api?t=search&apikey=segredo&q=x"), "").await.unwrap();
+        let g = testar("Meu", &format!("{base}/1/api?t=search&apikey=segredo&q=x"), "", &Saida::Livre).await.unwrap();
         assert_eq!((g.url, g.chave.as_str()), (f.url.clone(), "segredo"));
 
         let r = tudo(f, "maçã & cia").await;
         // O "&" do termo quebraria o XML de teste se não chegasse como veio.
         assert!(r.is_err());
-        let r = juntar(tudo(testar("J", &format!("{base}/1"), "segredo").await.unwrap(), "maçã verde").await.unwrap());
+        let r = juntar(tudo(testar("J", &format!("{base}/1"), "segredo", &Saida::Livre).await.unwrap(), "maçã verde").await.unwrap());
         let titulos: Vec<_> = r.iter().map(|r| r.titulo.as_str()).collect();
         assert_eq!(titulos, ["maçã verde C", "maçã verde A & B", "maçã verde D"]);
         let a = &r[1];
@@ -739,7 +750,7 @@ pub mod tests {
     #[tokio::test]
     async fn explica_o_que_deu_errado() {
         let base = servidor().await;
-        let erro = |url: String, chave: &'static str| async move { testar("x", &url, chave).await.unwrap_err() };
+        let erro = |url: String, chave: &'static str| async move { testar("x", &url, chave, &Saida::Livre).await.unwrap_err() };
         assert!(erro(format!("{base}/1/api"), "errada").await.contains("chave"));
         assert!(erro(format!("{base}/nada"), "").await.contains("404"));
         assert!(erro(format!("{base}/noticias"), "").await.contains("não tem links de torrent"));
@@ -751,14 +762,14 @@ pub mod tests {
     #[tokio::test]
     async fn rss_filtra_pelo_texto() {
         let base = servidor().await;
-        let f = testar("", &format!("{base}/rss"), "").await.unwrap();
+        let f = testar("", &format!("{base}/rss"), "", &Saida::Livre).await.unwrap();
         assert_eq!((f.nome.as_str(), f.tipo), ("Distros", Tipo::Rss));
         let r = tudo(f.clone(), "NETINST debian").await.unwrap();
         assert_eq!(r.len(), 1);
         assert_eq!((r[0].seeds, r[0].tamanho), (Some(7), Some(1536 * 1024 * 1024)));
         assert!(tudo(f, "ubuntu").await.unwrap().is_empty());
         // Com {busca}, quem escolhe é o site.
-        let f = testar("", &format!("{base}/rss?q={{busca}}"), "").await.unwrap();
+        let f = testar("", &format!("{base}/rss?q={{busca}}"), "", &Saida::Livre).await.unwrap();
         assert_eq!(tudo(f, "ubuntu").await.unwrap().len(), 2);
     }
 
@@ -792,7 +803,7 @@ pub mod tests {
     #[tokio::test]
     async fn rss_so_com_o_hash() {
         let base = servidor().await;
-        let f = testar("", &format!("{base}/academico"), "").await.unwrap();
+        let f = testar("", &format!("{base}/academico"), "", &Saida::Livre).await.unwrap();
         let r = tudo(f, "enwiki").await.unwrap();
         assert_eq!(r[0].tamanho, Some(27131096080));
         assert!(matches!(r[0].origem(), Source::Magnet(m) if m.ends_with(H1)));
@@ -803,7 +814,7 @@ pub mod tests {
         let base = servidor().await;
         let ir = |c: &'static str| {
             let url = format!("{base}{c}");
-            async move { abrir(&url, "t").await }
+            async move { abrir(&url, "t", &Saida::Livre).await }
         };
         assert!(matches!(ir("/dl/magnet").await, Ok(Source::Magnet(_))));
         assert!(matches!(ir("/dl/arquivo").await, Ok(Source::Bytes { bytes, .. }) if bytes == b"d4:infoe"));

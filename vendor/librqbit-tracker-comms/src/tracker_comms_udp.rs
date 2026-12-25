@@ -244,6 +244,7 @@ struct ClientLocked {
 
 struct ClientShared {
     sock: UdpSocket,
+    bind_device: Option<BindDevice>,
     locked: RwLock<ClientLocked>,
 }
 
@@ -282,6 +283,7 @@ impl UdpTrackerClient {
         let client = Self {
             state: Arc::new(ClientShared {
                 sock,
+                bind_device: bind_device.cloned(),
                 locked: RwLock::new(Default::default()),
             }),
         };
@@ -292,6 +294,15 @@ impl UdpTrackerClient {
         });
 
         Ok(client)
+    }
+
+    /// Resolve through the device this client is bound to.
+    pub(crate) async fn lookup_host(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> std::io::Result<Vec<SocketAddr>> {
+        BindDevice::lookup_host(self.state.bind_device.as_ref(), host, port).await
     }
 
     async fn run(self) -> anyhow::Result<()> {

@@ -21,7 +21,7 @@ Mantido por **Jhonatan Vicentini** ([@JhonatanVicentini](https://github.com/Jhon
 - Filtros (baixando, semeando, concluídos, pausados, com erro) e busca por nome
 - Baixa direto do site quando o torrent permite (webseed), como nos do Internet Archive
 - Limite de velocidade de download e upload
-- VPN obrigatória (opcional): torrents só usam o adaptador da VPN e param se ela cair
+- VPN obrigatória (opcional): torrents, busca e atualização só usam o adaptador da VPN e param se ela cair
 - Aviso do Windows quando um download termina
 - Tema escuro, claro ou igual ao Windows
 - Assistentes de IA, como o Claude, podem controlar o app por MCP (desligado de fábrica)
@@ -55,15 +55,24 @@ O Maré não traz uma VPN: ele usa a que você já tem (WireGuard, OpenVPN ou o 
 1. Conecte a VPN.
 2. Em **Configurações → VPN**, escolha o adaptador dela.
 
-A partir daí, baixar e semear passam só por esse adaptador: conexões com os pares, DHT,
-trackers e o download direto de sites. Se a VPN cair, o motor para, e volta sozinho quando ela reconectar. Se ela já
-estiver desligada quando o Maré abrir, nada sai até ela conectar.
+A partir daí, tudo que o Maré manda para a internet sai só por esse adaptador: conexões com os pares,
+DHT, trackers, download direto de sites, busca, atualização e a resolução de nomes (DNS). Se a VPN
+cair, o motor para, e volta sozinho quando ela reconectar. Se ela já estiver desligada quando o Maré
+abrir, nada sai até ela conectar.
 
-- Com a VPN, o Maré usa só IPv4 e desliga o UPnP e a busca de pares na rede local.
-- Os nomes dos trackers são resolvidos pelo DNS do Windows. A maioria das VPNs cuida disso.
-- A busca não passa pela VPN: as fontes veem o seu IP normal, na pesquisa e ao entregar um
-  `.torrent` que esteja no servidor delas.
-- Para receber conexões de fora ao semear, a VPN precisa oferecer redirecionamento de porta.
+- O rodapé mostra se a VPN esconde mesmo o seu IP. Para isso o Maré pergunta o IP à Cloudflare, por
+  dentro da VPN, a cada 10 minutos, e à Amazon, pela rede normal, ao conectar ou se o IP da VPN mudar.
+- Os nomes são resolvidos por DNS sobre HTTPS (Cloudflare e, se ela falhar, Google), por dentro da
+  VPN. O DNS do Windows não é usado.
+- Só fontes de busca neste computador ou na rede local, como o Jackett, são consultadas fora da VPN.
+  O próprio Jackett consulta os sites pela rede dele, e o Maré não controla isso.
+- Usa só IPv4 e desliga o UPnP e a busca de pares na rede local.
+- A identidade na DHT é sorteada a cada conexão, e a porta também, se você não tiver trocado a 6891.
+- Para receber conexões de fora ao semear, a VPN precisa oferecer redirecionamento de porta. Escolha
+  em **Configurações → Rede** a porta que ela der.
+
+O que o Maré não resolve: o serviço de VPN sabe o seu IP real; quem viu você num torrent sem VPN pode
+reconhecer o mesmo torrent depois, com ela; e a lista de torrents fica neste computador sem criptografia.
 
 ## Baixar
 
@@ -89,7 +98,7 @@ baixa o `Mare.exe`, confere o SHA-256 informado pelo GitHub e testa se ele abre.
 com a janela fechada; com ela aberta, aparece o botão **Atualizar agora**. Os torrents param por
 alguns segundos e continuam de onde estavam. Dá para desligar em Configurações → Programa.
 
-Essa consulta não passa pela VPN escolhida no Maré: o GitHub vê o seu IP normal.
+Com uma VPN escolhida no Maré, essa consulta e o download saem por ela, e esperam se ela não tiver internet.
 
 ### Publicar uma versão
 
@@ -180,6 +189,7 @@ de forma portátil, num pendrive).
 | `src/instancia.rs` | Garante um Maré aberto por vez e passa pedidos para ele |
 | `src/bandeja.rs` | Ícone perto do relógio |
 | `src/icone.rs` | O ícone do Maré, desenhado em código |
+| `src/rede.rs` | Por onde saem busca e atualização, DNS por dentro da VPN e conferência do IP |
 | `src/vpn.rs` | Lista os adaptadores de rede e diz se o da VPN está no ar |
 | `src/theme.rs` | Paleta de cores, estilo e fontes (Segoe UI) |
 | `src/widgets.rs` | Peças visuais: barra de progresso, selos, botões, logotipo |

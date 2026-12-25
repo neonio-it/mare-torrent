@@ -15,16 +15,17 @@ use std::{
 
 use eframe::egui;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, ListenerOptions, Magnet, ManagedTorrent,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, HostResolver, ListenerOptions, Magnet, ManagedTorrent,
     Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash,
     limits::LimitsConfig,
 };
 
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinSet};
 
 use crate::{
     busca::{self, Fonte, Resultado},
-    settings::{Settings, data_dir},
+    rede::{self, IpVisivel, SEM_VPN, Saida},
+    settings::{PORTA_PADRAO, Settings, data_dir},
     vpn::{self, Adaptador},
 };
 
@@ -216,6 +217,7 @@ pub struct Engine {
     port_slot: Arc<RwLock<Option<u16>>>,
     rede: Arc<RwLock<EstadoRede>>,
     limits: Arc<RwLock<LimitsConfig>>,
+    ip: Arc<RwLock<IpVisivel>>,
     vpn_tx: watch::Sender<Option<String>>,
 }
 
@@ -237,11 +239,14 @@ impl Engine {
         )));
         let (vpn_tx, vpn_rx) = watch::channel(settings.vpn_adaptador.clone());
 
+        let ip = Arc::new(RwLock::new(IpVisivel::Conferindo));
+
         rt.spawn(
             Supervisor {
                 session: session.clone(),
                 port_slot: port_slot.clone(),
                 rede: rede.clone(),
+                ip: ip.clone(),
                 limits: limits.clone(),
                 tx: tx.clone(),
                 ctx: ctx.clone(),
@@ -262,6 +267,7 @@ impl Engine {
             port_slot,
             rede,
             limits,
+            ip,
             vpn_tx,
         }
     }
@@ -281,6 +287,11 @@ impl Engine {
 
     pub fn rede(&self) -> EstadoRede {
         self.rede.read().unwrap().clone()
+    }
+
+    /// O que a internet vê. Só vale com `EstadoRede::Vpn`.
+    pub fn ip_visivel(&self) -> IpVisivel {
+        *self.ip.read().unwrap()
     }
 
     pub fn is_ready(&self) -> bool {
@@ -321,7 +332,8 @@ impl Engine {
     /// Busca nas fontes; cada resposta volta como `Encontrados`.
     pub fn buscar(&self, req: u64, fontes: Vec<Fonte>, termo: String) -> tokio::task::AbortHandle {
         let remote = self.remote();
-        let tarefa = self.rt.spawn(busca::buscar(fontes, termo, move |fonte, result| {
+        let saida = remote.saida();
+        let tarefa = self.rt.spawn(busca::buscar(fontes, termo, saida, move |fonte, result| {
             remote.send(EngineEvent::Encontrados { req, fonte, result });
         }));
         tarefa.abort_handle()
@@ -331,7 +343,7 @@ impl Engine {
     pub fn testar_fonte(&self, req: u64, nome: String, url: String, chave: String) {
         let remote = self.remote();
         self.rt.spawn(async move {
-            let result = busca::testar(&nome, &url, &chave).await;
+            let result = busca::testar(&nome, &url, &chave, &remote.saida()).await;
             remote.send(EngineEvent::FonteTestada { req, result });
         });
     }
@@ -354,6 +366,8 @@ impl Engine {
             ctx: self.ctx.clone(),
             rede: self.rede.clone(),
             limits: self.limits.clone(),
+            ip: self.ip.clone(),
+            exigida: self.vpn_tx.subscribe(),
         }
     }
 
@@ -410,14 +424,13 @@ impl Engine {
     }
 }
 
-const SEM_VPN: &str = "A VPN escolhida não está conectada. Conecte a VPN e tente de novo.";
-
 /// Mantém a sessão do librqbit de acordo com a rede: inicia, para quando a VPN cai e
 /// reinicia quando ela volta (ou volta com outro endereço).
 struct Supervisor {
     session: Arc<RwLock<Option<Arc<Session>>>>,
     port_slot: Arc<RwLock<Option<u16>>>,
     rede: Arc<RwLock<EstadoRede>>,
+    ip: Arc<RwLock<IpVisivel>>,
     limits: Arc<RwLock<LimitsConfig>>,
     tx: mpsc::Sender<EngineEvent>,
     ctx: egui::Context,
@@ -429,6 +442,8 @@ impl Supervisor {
     async fn run(self, mut vpn_rx: watch::Receiver<Option<String>>) {
         let _ = tokio::fs::create_dir_all(&self.downloads).await;
         let mut ultimo_erro: Option<String> = None;
+        // Com um lugar só: conferir a VPN nova encerra a conferência da anterior.
+        let mut vigia = JoinSet::new();
         loop {
             let exigida = vpn_rx.borrow_and_update().clone();
             let desejada = match exigida {
@@ -441,7 +456,16 @@ impl Supervisor {
 
             if *self.rede.read().unwrap() != desejada {
                 *self.rede.write().unwrap() = desejada.clone();
+                vigia.shutdown().await;
+                *self.ip.write().unwrap() = IpVisivel::Conferindo;
                 self.parar().await;
+                if let EstadoRede::Vpn(a) = &desejada {
+                    let (ip, ctx) = (self.ip.clone(), self.ctx.clone());
+                    vigia.spawn(rede::vigiar_ip(a.clone(), move |novo| {
+                        *ip.write().unwrap() = novo;
+                        ctx.request_repaint();
+                    }));
+                }
                 ultimo_erro = None;
                 self.ctx.request_repaint();
             }
@@ -479,14 +503,14 @@ impl Supervisor {
     }
 
     async fn iniciar(&self, rede: &EstadoRede) -> anyhow::Result<()> {
-        let adaptador = match rede {
-            EstadoRede::Vpn(a) => Some(a.nome.as_str()),
+        let vpn = match rede {
+            EstadoRede::Vpn(a) => Some((a.nome.as_str(), rede::Dns::novo(a)?)),
             _ => None,
         };
         let limits = *self.limits.read().unwrap();
         // Tenta a porta escolhida; se estiver ocupada, deixa o sistema escolher uma.
         let nova = |port| {
-            Session::new_with_opts(self.downloads.clone(), session_options(port, limits, adaptador))
+            Session::new_with_opts(self.downloads.clone(), session_options(port, limits, vpn.clone()))
         };
         let mut result = nova(self.port).await;
         if result.is_err() && self.port != 0 {
@@ -520,17 +544,25 @@ pub struct Remote {
     ctx: egui::Context,
     rede: Arc<RwLock<EstadoRede>>,
     limits: Arc<RwLock<LimitsConfig>>,
+    ip: Arc<RwLock<IpVisivel>>,
+    exigida: watch::Receiver<Option<String>>,
 }
 
 impl Remote {
     #[cfg(test)]
     pub fn sem_sessao(rede: EstadoRede) -> Self {
+        let exigida = match &rede {
+            EstadoRede::SemVpn(nome) => Some(nome.clone()),
+            _ => None,
+        };
         Remote {
             session: Default::default(),
             tx: mpsc::channel().0,
             ctx: Default::default(),
             rede: Arc::new(RwLock::new(rede)),
             limits: Arc::new(RwLock::new(limits_config(0, 0))),
+            ip: Arc::new(RwLock::new(IpVisivel::Conferindo)),
+            exigida: watch::channel(exigida).1,
         }
     }
 
@@ -545,6 +577,16 @@ impl Remote {
 
     pub fn rede(&self) -> EstadoRede {
         self.rede.read().unwrap().clone()
+    }
+
+    /// Por onde sai uma conexão que não é de torrent. Parte da escolha da pessoa, e não de
+    /// `rede()`, que demora um instante para acompanhar uma troca.
+    pub fn saida(&self) -> Saida {
+        Saida::atual(self.exigida.borrow().as_deref())
+    }
+
+    pub fn ip_visivel(&self) -> IpVisivel {
+        *self.ip.read().unwrap()
     }
 
     /// A sessão pode ainda estar subindo: espera um pouco. Sem a VPN exigida, nem tenta.
@@ -565,7 +607,7 @@ impl Remote {
     pub async fn resolve(&self, source: Source, timeout: Duration) -> Result<Resolution, String> {
         let session = self.wait_session().await?;
         let source = match source {
-            Source::DaFonte { url, titulo } => busca::abrir(&url, &titulo).await?,
+            Source::DaFonte { url, titulo } => busca::abrir(&url, &titulo, &self.saida()).await?,
             outra => outra,
         };
 
@@ -759,8 +801,21 @@ mod futures_like {
 
 /// Com `adaptador`, tudo que é torrent (pares, DHT e trackers) sai só por ele, em IPv4.
 /// UPnP e a busca de pares na rede local ficam desligados, porque são da rede de fora da VPN.
-fn session_options(port: u16, limits: LimitsConfig, adaptador: Option<&str>) -> SessionOptions {
+///
+/// Nada que se repita entre as duas redes, para ninguém ligar o IP da VPN ao real: na DHT, o
+/// identificador e a porta são sorteados a cada conexão, em vez de virem do arquivo usado sem VPN.
+/// A porta dos pares também, a menos que a pessoa tenha escolhido uma (a VPN pode ter
+/// redirecionamento para ela).
+fn session_options(port: u16, limits: LimitsConfig, vpn: Option<(&str, rede::Dns)>) -> SessionOptions {
+    let (adaptador, dns) = vpn.unzip();
+    let port = if adaptador.is_some() && port == PORTA_PADRAO { 0 } else { port };
+    let dht = match adaptador {
+        Some(_) => DhtSessionConfig { persistence: None, ..Default::default() },
+        None => DhtSessionConfig::default(),
+    };
     SessionOptions {
+        dht: Some(dht),
+        bind_device_resolver: dns.map(|d| Arc::new(d) as Arc<dyn HostResolver>),
         fastresume: true,
         persistence: Some(SessionPersistenceConfig::Json {
             folder: Some(data_dir().join("sessao")),
@@ -775,7 +830,8 @@ fn session_options(port: u16, limits: LimitsConfig, adaptador: Option<&str>) -> 
         ipv4_only: adaptador.is_some(),
         disable_local_service_discovery: adaptador.is_some(),
         ratelimits: limits,
-        client_name_and_version: Some(format!("Mare/{}", env!("CARGO_PKG_VERSION"))),
+        // O nome fica o do librqbit, igual ao de outros programas que o usam: "Mare" é raro e
+        // ajudaria a reconhecer a pessoa.
         ..Default::default()
     }
 }
@@ -1024,16 +1080,50 @@ mod tests {
 
     #[test]
     fn com_vpn_nada_sai_por_fora() {
-        let o = session_options(6891, LimitsConfig::default(), Some("wg0"));
+        let a = Adaptador { nome: "wg0".into(), indice: 1, ip: [10, 0, 0, 2].into() };
+        let vpn = || Some(("wg0", rede::Dns::novo(&a).unwrap()));
+        let o = session_options(PORTA_PADRAO, LimitsConfig::default(), vpn());
         let l = o.listen.unwrap();
         assert_eq!(o.bind_device_name.as_deref(), Some("wg0"));
         assert!(o.ipv4_only && l.ipv4_only);
         assert!(o.disable_local_service_discovery);
         assert!(!l.enable_upnp_port_forwarding);
+        // Nem o DNS do sistema, nem o que identificaria a pessoa fora da VPN.
+        assert!(o.bind_device_resolver.is_some());
+        assert!(o.dht.unwrap().persistence.is_none());
+        assert_eq!(l.listen_addr.port(), 0);
+        let escolhida = session_options(50000, LimitsConfig::default(), vpn());
+        assert_eq!(escolhida.listen.unwrap().listen_addr.port(), 50000);
 
         let o = session_options(6891, LimitsConfig::default(), None);
         assert!(o.bind_device_name.is_none() && !o.ipv4_only);
         assert!(o.listen.unwrap().enable_upnp_port_forwarding);
+    }
+
+    /// Usa a internet de verdade: `cargo test -- --ignored`. Preso a um adaptador e sem nada
+    /// guardado, só entra na DHT quem resolveu os endereços iniciais pelo DNS da VPN.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "precisa de internet"]
+    async fn entra_na_dht_pelo_adaptador() {
+        let a = vpn::listar().into_iter().next().unwrap();
+        let dns = rede::Dns::novo(&a).unwrap();
+        let dir = std::env::temp_dir().join(format!("mare-dht-{}", std::process::id()));
+        let opts = SessionOptions {
+            persistence: None,
+            ..session_options(0, LimitsConfig::default(), Some((&a.nome, dns)))
+        };
+        let sessao = Session::new_with_opts(dir.clone(), opts).await.unwrap();
+        let mut nos = 0;
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            nos = sessao.get_dht().unwrap().stats().routing_table_size;
+            if nos > 0 {
+                break;
+            }
+        }
+        sessao.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(nos > 0);
     }
 
     #[test]

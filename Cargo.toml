@@ -1,6 +1,6 @@
 [package]
 name = "mare"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Maré: um cliente de torrent leve para Windows, feito em Rust"
 license = "MIT"
@@ -51,4 +51,6 @@ opt-level = 3
 # O que mudou e por quê: vendor/README.md.
 [patch.crates-io]
 librqbit = { path = "vendor/librqbit" }
+librqbit-dht = { path = "vendor/librqbit-dht" }
 librqbit-dualstack-sockets = { path = "vendor/librqbit-dualstack-sockets" }
+librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }

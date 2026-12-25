@@ -966,6 +966,7 @@ impl core::fmt::Debug for ResponseOrError {
 
 struct DhtWorker {
     socket: UdpSocket,
+    bind_device: Option<BindDevice>,
     dht: Arc<DhtState>,
 }
 
@@ -995,10 +996,15 @@ impl DhtWorker {
     }
 
     async fn bootstrap_hostname(&self, hostname: &str) -> crate::Result<()> {
-        let addrs = tokio::net::lookup_host(hostname)
-            .await
-            .map_err(|err| Error::lookup(hostname, err))?
-            .collect::<Vec<_>>();
+        let lookup = async {
+            let (host, port) = hostname
+                .rsplit_once(':')
+                .and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?)))
+                .ok_or_else(|| std::io::Error::other("expected host:port"))?;
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            BindDevice::lookup_host(self.bind_device.as_ref(), host, port).await
+        };
+        let addrs = lookup.await.map_err(|err| Error::lookup(hostname, err))?;
         let v4 = RecursiveRequest::find_node_for_routing_table(
             self.dht.clone(),
             self.dht.id,
@@ -1344,6 +1350,7 @@ impl DhtState {
                 .unwrap_or_else(|| crate::DHT_BOOTSTRAP.iter().map(|v| v.to_string()).collect());
 
             let token = config.cancellation_token.take().unwrap_or_default();
+            let bind_device = config.bind_device.cloned();
 
             let (in_tx, in_rx) = unbounded_channel();
             let state = Arc::new(Self::new_internal(
@@ -1363,7 +1370,11 @@ impl DhtState {
                 {
                     let state = state.clone();
                     async move {
-                        let worker = DhtWorker { socket, dht: state };
+                        let worker = DhtWorker {
+                            socket,
+                            bind_device,
+                            dht: state,
+                        };
                         worker.start(in_rx, &bootstrap_addrs).await
                     }
                 },

@@ -9,8 +9,10 @@ não baixa direto de sites (webseed), e os torrents do Internet Archive dependem
 
 | Pacote | Versão | O que mudou |
 | --- | --- | --- |
-| `librqbit-dualstack-sockets` | 0.7.0 | `BindDevice` funciona no Windows: usa o IPv4 do adaptador e `IP_UNICAST_IF`. IPv6 é recusado em vez de sair por fora. Arquivos: `bind_device.rs`, `socket.rs`, `connect.rs` e testes |
-| `librqbit` | 9.1.0 | No Windows, as consultas HTTP aos trackers também saem pelo IPv4 do adaptador (`session.rs`). Sem os exemplos e a interface web. Baixa também dos sites que o torrent indica em `url-list` (webseed, BEP 19), pelo mesmo cliente HTTP dos trackers: `torrent_state/live/webseed.rs`, mais as ligações em `live/mod.rs` e `torrent_state/mod.rs`, marcadas com "Maré" |
+| `librqbit-dualstack-sockets` | 0.7.0 | `BindDevice` funciona no Windows: usa o IPv4 do adaptador e `IP_UNICAST_IF`. IPv6 é recusado em vez de sair por fora. `BindDevice` pode levar um resolvedor de nomes próprio (`HostResolver`), porque o DNS do sistema não respeita o adaptador. Arquivos: `bind_device.rs`, `socket.rs`, `connect.rs` e testes |
+| `librqbit` | 9.1.0 | No Windows, as consultas HTTP aos trackers também saem pelo IPv4 do adaptador (`session.rs`). Opção `bind_device_resolver` para resolver nomes por dentro do adaptador, e sem o proxy do sistema quando há adaptador. Sem os exemplos e a interface web. Baixa também dos sites que o torrent indica em `url-list` (webseed, BEP 19), pelo mesmo cliente HTTP dos trackers: `torrent_state/live/webseed.rs`, mais as ligações em `live/mod.rs` e `torrent_state/mod.rs`, marcadas com "Maré" |
+| `librqbit-dht` | 9.1.0 | Os endereços iniciais da DHT são resolvidos pelo `HostResolver` do adaptador (`dht.rs`). Sem o exemplo |
+| `librqbit-tracker-comms` | 9.1.0 | Os trackers UDP são resolvidos pelo `HostResolver` do adaptador (`tracker_comms.rs`, `tracker_comms_udp.rs`) |
 
 Quando o projeto original tiver suporte ao Windows, dá para apagar esta pasta e o
 `[patch.crates-io]`.

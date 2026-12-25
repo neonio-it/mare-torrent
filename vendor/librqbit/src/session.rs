@@ -63,6 +63,7 @@ use librqbit_core::{
     torrent_metainfo::{TorrentMetaV1Owned, ValidatedTorrentMetaV1Info},
 };
 use librqbit_lsd::{LocalServiceDiscovery, LocalServiceDiscoveryOptions};
+use librqbit_dualstack_sockets::HostResolver;
 use librqbit_utp::BindDevice;
 use parking_lot::RwLock;
 use peer_binary_protocol::Handshake;
@@ -431,6 +432,10 @@ pub struct SessionOptions {
     /// On OSX will use IP(V6)_BOUND_IF, on Linux will use SO_BINDTODEVICE.
     pub bind_device_name: Option<String>,
 
+    /// Maré: resolves names when `bind_device_name` is set, instead of the OS resolver, which may
+    /// use another device.
+    pub bind_device_resolver: Option<Arc<dyn HostResolver>>,
+
     /// Disable tracker communication
     pub disable_trackers: bool,
 
@@ -493,6 +498,7 @@ impl Default for SessionOptions {
         Self {
             dht: Some(DhtSessionConfig::default()),
             bind_device_name: None,
+            bind_device_resolver: None,
             disable_trackers: false,
             fastresume: false,
             persistence: None,
@@ -535,6 +541,19 @@ fn torrent_file_from_info_bytes(info_bytes: &[u8], trackers: &[url::Url]) -> any
     };
     bencode_serialize_to_writer(&v, &mut w)?;
     Ok(w.into())
+}
+
+/// Maré: name resolution for HTTP(S) trackers and webseeds, through the bound device.
+struct DeviceDns(BindDevice);
+
+impl reqwest::dns::Resolve for DeviceDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let bd = self.0.clone();
+        Box::pin(async move {
+            let addrs = BindDevice::lookup_host(Some(&bd), name.as_str(), 0).await?;
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 pub(crate) struct CheckedIncomingConnection {
@@ -590,7 +609,8 @@ impl Session {
             let bind_device = match opts.bind_device_name.as_ref() {
                 Some(name) => Some(
                     BindDevice::new_from_name(name)
-                        .with_context(|| format!("error creating bind device {name}"))?,
+                        .with_context(|| format!("error creating bind device {name}"))?
+                        .with_resolver(opts.bind_device_resolver.clone()),
                 ),
                 None => None,
             };
@@ -727,6 +747,15 @@ impl Session {
                     #[cfg(windows)]
                     if let Some(bd) = bind_device.as_ref() {
                         b = b.local_address(std::net::IpAddr::V4(bd.ipv4()));
+                    }
+                    // Maré: a system proxy would be reached from outside the device, or not at all.
+                    if bind_device.is_some() {
+                        b = b.no_proxy();
+                    }
+                    if let Some(bd) = bind_device.as_ref()
+                        && opts.bind_device_resolver.is_some()
+                    {
+                        b = b.dns_resolver(DeviceDns(bd.clone()));
                     }
                     b
                 };

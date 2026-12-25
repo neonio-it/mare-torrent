@@ -3,6 +3,7 @@
 //! De tempos em tempos pergunta qual é a última versão. Se for mais nova, baixa o `Mare.exe`
 //! dela, confere o SHA-256 que o GitHub informa e testa se o executável abre neste computador.
 //! Só então a versão fica "pronta"; quem decide a hora de trocar é a janela (`app.rs`).
+//! Com a VPN exigida, a consulta e o download saem por ela.
 
 use std::{
     path::{Path, PathBuf},
@@ -19,7 +20,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::{io::AsyncWriteExt, sync::Notify};
 
-use crate::instalacao;
+use crate::{engine::Remote, instalacao, rede::Saida};
 
 /// `MARE_API_ATUALIZACAO`, ao compilar, aponta para outro servidor. Serve só para testar.
 const API: &str = match option_env!("MARE_API_ATUALIZACAO") {
@@ -30,6 +31,8 @@ const ARQUIVO: &str = "Mare.exe";
 const MAX_TAMANHO: u64 = 300 * 1024 * 1024;
 const PRIMEIRA: Duration = Duration::from_secs(20);
 const INTERVALO: Duration = Duration::from_secs(6 * 3600);
+/// Depois de uma falha, que pode ser só a VPN ainda conectando.
+const TENTAR_DE_NOVO: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Estado {
@@ -46,16 +49,18 @@ pub struct Atualizador {
     estado: Arc<Mutex<Estado>>,
     automatico: Arc<AtomicBool>,
     pedido: Arc<Notify>,
+    remote: Remote,
     ctx: egui::Context,
 }
 
 impl Atualizador {
     /// Só o Maré instalado se atualiza: uma cópia solta ou recém-compilada fica como está.
-    pub fn iniciar(rt: &tokio::runtime::Handle, ctx: egui::Context, automatico: bool) -> Self {
+    pub fn iniciar(rt: &tokio::runtime::Handle, ctx: egui::Context, remote: Remote, automatico: bool) -> Self {
         let a = Self {
             estado: Arc::new(Mutex::new(Estado::Parado)),
             automatico: Arc::new(AtomicBool::new(automatico)),
             pedido: Default::default(),
+            remote,
             ctx,
         };
         if instalacao::instalado() {
@@ -104,12 +109,15 @@ impl Atualizador {
                 Ok(None) => Estado::EmDia,
                 Err(e) => Estado::Falhou(format!("{e:#}")),
             };
+            if matches!(novo, Estado::Falhou(_)) {
+                espera = TENTAR_DE_NOVO;
+            }
             self.mudar(novo);
         }
     }
 
     async fn procurar(&self) -> anyhow::Result<Option<String>> {
-        let http = cliente()?;
+        let http = cliente(&self.remote.saida())?;
         let Some(v) = ultima(&http, API).await? else { return Ok(None) };
         if !mais_nova(&v.versao, env!("CARGO_PKG_VERSION")) {
             return Ok(None);
@@ -125,8 +133,10 @@ impl Atualizador {
     }
 }
 
-fn cliente() -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+fn cliente(saida: &Saida) -> anyhow::Result<reqwest::Client> {
+    Ok(saida
+        .internet()
+        .map_err(anyhow::Error::msg)?
         .user_agent(concat!("Mare/", env!("CARGO_PKG_VERSION")))
         .https_only(API.starts_with("https://"))
         .connect_timeout(Duration::from_secs(20))
