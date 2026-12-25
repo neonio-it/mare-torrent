@@ -134,6 +134,26 @@ impl ManagedTorrentOptions {
     }
 }
 
+/// Maré: every name in the torrent must be a plain file name on Windows too. Used for new torrents,
+/// magnets and torrents restored from disk.
+fn check_names(info: &ValidatedTorrentMetaV1Info<ByteBufOwned>) -> anyhow::Result<()> {
+    let bad = |n: &str| {
+        n.contains(['/', '\\', ':', '\0'])
+            // Windows ignores trailing dots and spaces.
+            || (n.starts_with("..") && n.trim_end_matches([' ', '.']).is_empty())
+    };
+    let name = info.name();
+    if let Some(n) = name.iter().find(|n| bad(n)) {
+        bail!("unsafe name in torrent: {n:?}");
+    }
+    for fd in info.iter_file_details() {
+        if let Some(n) = fd.filename.iter_components().find(|n| bad(n)) {
+            bail!("unsafe name in torrent: {n:?}");
+        }
+    }
+    Ok(())
+}
+
 // Torrent bencodee "info" + some precomputed fields based on it for frequent access.
 pub struct TorrentMetadata {
     pub info: ValidatedTorrentMetaV1Info<ByteBufOwned>,
@@ -150,6 +170,7 @@ impl TorrentMetadata {
         torrent_bytes: Bytes,
         info_bytes: Bytes,
     ) -> anyhow::Result<Self> {
+        check_names(&info)?;
         let file_infos = info
             .iter_file_details_ext()
             .map(|fd| {

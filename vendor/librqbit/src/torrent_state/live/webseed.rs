@@ -7,7 +7,7 @@
 
 use std::{
     collections::HashMap,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroU32,
     sync::Arc,
     time::Duration,
@@ -18,7 +18,8 @@ use buffers::ByteBuf;
 use librqbit_core::{constants::CHUNK_SIZE, lengths::ValidPieceIndex};
 use parking_lot::Mutex;
 use peer_binary_protocol::Piece;
-use reqwest::{StatusCode, header::RANGE};
+use librqbit_dualstack_sockets::BindDevice;
+use reqwest::{StatusCode, header::RANGE, redirect::Policy};
 use sha1w::{ISha1, Sha1};
 use std::sync::atomic::Ordering;
 use tracing::{debug, debug_span};
@@ -60,16 +61,76 @@ pub(crate) fn parse_url_list(torrent_bytes: &[u8]) -> Vec<Url> {
         .collect()
 }
 
+fn is_local_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.octets()[0] == 0
+        }
+        IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.is_unspecified()
+        }
+    }
+}
+
+fn is_local(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => is_local_ip(ip.into()),
+        Some(url::Host::Ipv6(ip)) => is_local_ip(ip.into()),
+        _ => false,
+    }
+}
+
 /// The torrent's author picks these URLs. Don't let them craft requests to services
 /// on this computer or local network: plain file paths only, no query strings.
+/// Names that lead there are refused when resolved (`PublicDns`).
 fn allowed(url: &Url) -> bool {
-    let local = match url.host() {
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost") || !d.contains('.'),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
-        None => return false,
-    };
-    matches!(url.scheme(), "http" | "https") && !(local && url.query().is_some())
+    matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && !(is_local(url) && url.query().is_some())
+}
+
+/// The same rule for what only shows up during the request: redirects and name resolution.
+pub(crate) fn keep_out_of_local_network(
+    builder: reqwest::ClientBuilder,
+    device: Option<BindDevice>,
+) -> reqwest::ClientBuilder {
+    builder
+        .dns_resolver(PublicDns(device))
+        .redirect(Policy::custom(|a| {
+            let from_local = a.previous().last().is_some_and(is_local);
+            if a.previous().len() >= 10 {
+                a.error("too many redirects")
+            } else if !allowed(a.url()) || (is_local(a.url()) && !from_local) {
+                a.error("redirect to the local network")
+            } else {
+                a.follow()
+            }
+        }))
+}
+
+struct PublicDns(Option<BindDevice>);
+
+impl reqwest::dns::Resolve for PublicDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let device = self.0.clone();
+        Box::pin(async move {
+            let mut addrs: Vec<SocketAddr> = match device {
+                Some(d) => BindDevice::lookup_host(Some(&d), name.as_str(), 0)
+                    .await?
+                    .into_iter()
+                    .collect(),
+                None => tokio::net::lookup_host((name.as_str(), 0)).await?.collect(),
+            };
+            addrs.retain(|a| !is_local_ip(a.ip()));
+            if addrs.is_empty() {
+                return Err("the name leads to the local network".into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 /// Address of one file of the torrent, as defined by BEP 19.

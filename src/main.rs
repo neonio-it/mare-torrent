@@ -49,7 +49,10 @@ fn main() -> eframe::Result {
     }
 
     // Um .torrent ou magnet passado na linha de comando (ex.: "Abrir com" no Explorer).
-    let pedido = args.iter().find(|a| !a.starts_with("--")).cloned();
+    // Com o caminho completo, porque a pasta de trabalho muda logo abaixo.
+    let pedido = args.iter().find(|a| !a.starts_with("--")).map(|p| {
+        std::path::absolute(p).ok().filter(|a| a.is_file()).map_or_else(|| p.clone(), |a| a.to_string_lossy().into_owned())
+    });
     let escondido = tem(instalacao::SEGUNDO_PLANO);
     let espera = if tem(instalacao::AGUARDAR) { ESPERA_FECHAR } else { Duration::ZERO };
 
@@ -58,7 +61,6 @@ fn main() -> eframe::Result {
         // Já está aberto: ao iniciar com o Windows não há o que fazer; senão, mostra a janela dele.
         Ok(None) if escondido => return Ok(()),
         Ok(None) => {
-            let pedido = pedido.map(|p| std::path::absolute(&p).ok().filter(|a| a.is_file()).map_or(p, |a| a.to_string_lossy().into_owned()));
             let r = instancia::avisar(&settings::data_dir(), Aviso::Abrir(pedido));
             return terminar(r, "abrir");
         }
@@ -69,6 +71,7 @@ fn main() -> eframe::Result {
         }
     };
     instalacao::arrumar();
+    instalacao::sair_da_pasta();
 
     let (rgba, lado) = icone::rgba(64);
     let options = eframe::NativeOptions {

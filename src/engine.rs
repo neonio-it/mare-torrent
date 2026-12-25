@@ -914,6 +914,8 @@ fn friendly_error(e: &anyhow::Error) -> String {
     let low = msg.to_lowercase();
     if low.contains("not a valid magnet") {
         "Esse link magnet não é válido.".into()
+    } else if low.contains("unsafe name in torrent") {
+        "Esse torrent tem um nome de arquivo que não é seguro no Windows. O Maré não o abre.".into()
     } else if low.contains("error decoding") || low.contains("bencode") || low.contains("torrent_from_bytes") {
         "Esse arquivo não parece ser um .torrent válido.".into()
     } else if low.contains("error downloading") || low.contains("dns") || low.contains("connect") && low.contains("http") {
@@ -1037,6 +1039,9 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("certo/a b.bin")).unwrap(), a);
         assert_eq!(std::fs::read(dir.join("certo/sub/b.bin")).unwrap(), b);
         assert!(make_row(0, &h).do_site);
+        // O Windows precisa saber que o arquivo veio da internet.
+        #[cfg(windows)]
+        assert!(std::fs::read_to_string(dir.join("certo/a b.bin:Zone.Identifier")).unwrap().contains("ZoneId=3"));
         sessao.delete(TorrentIdOrHash::Hash(h.info_hash()), false).await.unwrap();
 
         // O que não confere não é gravado nem pedido para sempre; o resto baixa.
@@ -1075,6 +1080,77 @@ mod tests {
             assert!(pedidos.lock().unwrap().is_empty());
             sessao.stop().await;
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn torrent_com(pasta: &str, arquivo: &str, site: &str) -> Vec<u8> {
+        let mut t = format!(
+            "d4:infod5:filesld6:lengthi5e4:pathl4:leiaeed6:lengthi5e4:pathl{}:{arquivo}eee4:name{}:{pasta}12:piece lengthi16384e6:pieces20:",
+            arquivo.len(),
+            pasta.len()
+        )
+        .into_bytes();
+        t.extend([7u8; 20]);
+        t.extend(format!("e8:url-list{}:{site}e", site.len()).bytes());
+        t
+    }
+
+    async fn sessao_isolada(nome: &str) -> (Arc<Session>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mare-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = SessionOptions { dht: None, listen: None, disable_local_service_discovery: true, ..Default::default() };
+        (Session::new_with_opts(dir.clone(), opts).await.unwrap(), dir)
+    }
+
+    /// No Windows, "C:x" e "a:b" não são nomes: apontam para outro lugar.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recusa_nome_que_sai_da_pasta() {
+        let (sessao, dir) = sessao_isolada("nomes").await;
+        let abrir = async |pasta: &str, arquivo: &str| {
+            let opts = AddTorrentOptions { list_only: true, ..Default::default() };
+            sessao.add_torrent(AddTorrent::from_bytes(torrent_com(pasta, arquivo, "")), Some(opts)).await
+        };
+        for ruim in ["C:prova.dll", "C:", "a:b", ".. ", "..", "a/b", "a\\b"] {
+            assert!(abrir("pacote", ruim).await.is_err(), "{ruim}");
+        }
+        let e = abrir("C:pacote", "ok").await.err().unwrap();
+        assert!(friendly_error(&e).contains("não é seguro"), "{e:#}");
+        for bom in ["a.b", "...e fim.mkv", ".oculto", "Ação (2026) [x]"] {
+            assert!(abrir("pacote", bom).await.is_ok(), "{bom}");
+        }
+        sessao.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Nem por redirecionamento, nem por um nome que leva a este computador.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn site_do_torrent_nao_alcanca_a_rede_local() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let porta = l.local_addr().unwrap().port();
+        let pedidos: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let anotar = pedidos.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = vec![0; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                anotar.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or_default().into());
+                let r = "HTTP/1.1 302 Found\r\nLocation: /alvo?acao=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(r.as_bytes()).await;
+            }
+        });
+        let (sessao, dir) = sessao_isolada("rede-local").await;
+        for (host, chega) in [("127.0.0.1", true), ("localhost", false)] {
+            let t = torrent_com(host, "b", &format!("http://{host}:{porta}/"));
+            sessao.add_torrent(AddTorrent::from_bytes(t), None).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let p = pedidos.lock().unwrap().clone();
+            // O caminho leva o nome do torrent, que aqui é o do servidor.
+            assert_eq!(p.iter().any(|p| p.contains(&format!("/{host}/"))), chega, "{host}: {p:?}");
+            assert!(!p.iter().any(|p| p.contains("alvo")), "{p:?}");
+        }
+        sessao.stop().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

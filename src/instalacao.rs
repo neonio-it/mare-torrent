@@ -89,6 +89,16 @@ pub fn arrumar() {
     let _ = registrar();
 }
 
+/// O atalho abre o Maré na pasta de instalação. Trabalhar em outra evita que um arquivo gravado
+/// ou procurado sem caminho completo caia ao lado do executável.
+pub fn sair_da_pasta() {
+    if instalado() && std::env::var_os("MARE_DATA_DIR").is_none()
+        && let Some(casa) = dirs::home_dir()
+    {
+        let _ = std::env::set_current_dir(casa);
+    }
+}
+
 fn limpar(pasta: &Path) {
     for e in std::fs::read_dir(pasta).into_iter().flatten().flatten() {
         let nome = e.file_name().to_string_lossy().into_owned();

@@ -296,7 +296,7 @@ impl TrackerComms {
         if !response.status().is_success() {
             anyhow::bail!("tracker responded with {:?}", response.status());
         }
-        let bytes = response.bytes().await?;
+        let bytes = read_limited(response, MAX_RESPONSE).await?;
         if let Ok((error, _)) =
             bencode::from_bytes_with_rest::<tracker_comms_http::TrackerError>(&bytes)
         {
@@ -437,4 +437,22 @@ impl TrackerComms {
             }
         }
     }
+}
+
+/// Maré: the largest answer accepted from an HTTP tracker.
+const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+
+/// Maré: reads a response without letting the server fill the memory.
+pub async fn read_limited(
+    mut response: reqwest::Response,
+    max: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let mut all = Vec::new();
+    while let Some(part) = response.chunk().await? {
+        if all.len() + part.len() > max {
+            anyhow::bail!("response is larger than {max} bytes");
+        }
+        all.extend_from_slice(&part);
+    }
+    Ok(all)
 }
