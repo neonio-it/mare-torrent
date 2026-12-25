@@ -11,6 +11,7 @@ mod icone;
 mod instalacao;
 mod instancia;
 mod mcp;
+mod rede;
 mod settings;
 mod theme;
 mod util;

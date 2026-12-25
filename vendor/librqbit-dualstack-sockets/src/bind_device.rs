@@ -2,9 +2,22 @@
 pub(crate) mod tests;
 
 use crate::Error;
-use std::{ffi::CString, num::NonZeroU32, str::FromStr};
+use std::{
+    ffi::CString,
+    net::{IpAddr, SocketAddr},
+    num::NonZeroU32,
+    str::FromStr,
+    sync::Arc,
+};
 
-#[derive(Debug, Clone)]
+use futures::future::BoxFuture;
+
+/// Resolves host names without leaving the bound device. The OS resolver ignores the binding.
+pub trait HostResolver: Send + Sync {
+    fn resolve(&self, host: String) -> BoxFuture<'static, std::io::Result<Vec<IpAddr>>>;
+}
+
+#[derive(Clone)]
 pub struct BindDevice {
     #[allow(unused)]
     index: NonZeroU32,
@@ -12,6 +25,16 @@ pub struct BindDevice {
     name: CString,
     #[cfg(windows)]
     ipv4: std::net::Ipv4Addr,
+    resolver: Option<Arc<dyn HostResolver>>,
+}
+
+impl std::fmt::Debug for BindDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BindDevice")
+            .field("index", &self.index)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 impl BindDevice {
@@ -22,7 +45,11 @@ impl BindDevice {
         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
         let index = NonZeroU32::new(index)
             .ok_or_else(|| Error::BindDeviceInvalidError(std::io::Error::last_os_error()))?;
-        Ok(Self { index, name })
+        Ok(Self {
+            index,
+            name,
+            resolver: None,
+        })
     }
 
     #[cfg(windows)]
@@ -53,7 +80,30 @@ impl BindDevice {
             index: NonZeroU32::new(nic.index).ok_or(Error::BindDeviceInvalid)?,
             name: CString::new(name).map_err(|_| Error::BindDeviceInvalid)?,
             ipv4,
+            resolver: None,
         })
+    }
+
+    pub fn with_resolver(mut self, resolver: Option<Arc<dyn HostResolver>>) -> Self {
+        self.resolver = resolver;
+        self
+    }
+
+    /// Resolve with `bind_device`'s own resolver, if it has one. Its errors never fall back to the
+    /// OS resolver, as that could go out through another device.
+    pub async fn lookup_host(
+        bind_device: Option<&Self>,
+        host: &str,
+        port: u16,
+    ) -> std::io::Result<Vec<SocketAddr>> {
+        if let Some(r) = bind_device.and_then(|bd| bd.resolver.as_ref()) {
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                return Ok(vec![(ip, port).into()]);
+            }
+            let ips = r.resolve(host.to_owned()).await?;
+            return Ok(ips.into_iter().map(|ip| (ip, port).into()).collect());
+        }
+        Ok(tokio::net::lookup_host((host, port)).await?.collect())
     }
 
     /// The adapter's IPv4 address at the time this was created.

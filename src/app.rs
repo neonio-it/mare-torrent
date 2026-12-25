@@ -23,6 +23,7 @@ use crate::{
     engine::{Engine, EngineEvent, EstadoRede, Resolved, Row, Source, Status, Totals, magnet_hash},
     instalacao,
     instancia::{Aviso, Instancia},
+    rede::IpVisivel,
     settings::{Settings, Tema},
     theme::{self, Palette, semibold},
     util,
@@ -157,7 +158,7 @@ impl MareApp {
         let settings = Settings::load();
         let engine = Engine::start(cc.egui_ctx.clone(), &settings);
         let avisos = instancia.as_ref().and_then(|i| i.atender(cc.egui_ctx.clone()).ok());
-        let atualizador = Atualizador::iniciar(engine.runtime(), cc.egui_ctx.clone(), settings.atualizar_sozinho);
+        let atualizador = Atualizador::iniciar(engine.runtime(), cc.egui_ctx.clone(), engine.remote(), settings.atualizar_sozinho);
         let escondido = escondido && initial.is_none();
         if escondido {
             disfarcar(cc, true);
@@ -666,8 +667,8 @@ impl MareApp {
                         let rede = self.engine.rede();
                         match &rede {
                             EstadoRede::Vpn(a) => {
-                                ui.label(small(format!("🔒 VPN {}", a.nome), p.success))
-                                    .on_hover_text(format!("Torrents só saem por este adaptador ({})", a.ip));
+                                let (texto, cor, explicacao) = situacao_da_vpn(&a.nome, self.engine.ip_visivel(), &p);
+                                ui.label(small(texto, cor)).on_hover_text(explicacao);
                             }
                             EstadoRede::SemVpn(_) => {
                                 ui.label(small("🔒 VPN desconectada".into(), p.danger));
@@ -1298,11 +1299,17 @@ impl MareApp {
                 });
                 ui.label(
                     RichText::new(
-                        "Conecte a sua VPN e escolha o adaptador dela. Baixar e semear passam a usar só ela; se ela cair, tudo para até voltar.",
+                        "Conecte a sua VPN e escolha o adaptador dela. Torrents, busca e atualizações passam a usar só ela; se ela cair, tudo para até voltar. Sem VPN, quem baixa o mesmo torrent vê o seu IP.",
                     )
                     .size(12.0)
                     .color(p.muted),
                 );
+                if let EstadoRede::Vpn(a) = self.engine.rede()
+                    && escolha.as_ref() == Some(&a.nome)
+                {
+                    let (_, cor, explicacao) = situacao_da_vpn(&a.nome, self.engine.ip_visivel(), &p);
+                    ui.label(RichText::new(explicacao).size(12.0).color(cor));
+                }
                 if escolha != atual {
                     self.settings.vpn_adaptador = escolha.clone();
                     self.engine.set_vpn(escolha);
@@ -1399,6 +1406,37 @@ impl eframe::App for MareApp {
 }
 
 // ---------------------------------------------------------------- auxiliares
+
+/// O cadeado verde só aparece quando o IP mudou de verdade.
+fn situacao_da_vpn(nome: &str, ip: IpVisivel, p: &Palette) -> (String, Color32, String) {
+    match ip {
+        IpVisivel::Conferindo => (
+            format!("VPN {nome}: conferindo o IP…"),
+            p.muted,
+            "Vendo qual IP a internet enxerga por este adaptador.".into(),
+        ),
+        IpVisivel::Escondido(ip) => (
+            format!("🔒 VPN {nome}"),
+            p.success,
+            format!("A internet vê o IP {ip}, diferente do da sua rede normal."),
+        ),
+        IpVisivel::Exposto(ip) => (
+            "⚠ A VPN não esconde o seu IP".into(),
+            p.danger,
+            format!("Por “{nome}” a internet vê o IP {ip}, o mesmo da sua rede normal. Escolha o adaptador da VPN ou confira a conexão dela."),
+        ),
+        IpVisivel::SemComparacao(ip) => (
+            format!("VPN {nome}: confira o IP"),
+            p.warning,
+            format!("A internet vê o IP {ip}. Não deu para comparar com o da sua rede normal: confira se este é o da VPN."),
+        ),
+        IpVisivel::SemInternet => (
+            "⚠ A VPN não leva à internet".into(),
+            p.danger,
+            format!("“{nome}” está no ar, mas nada chega à internet por ele. No Tailscale, é preciso escolher um nó de saída."),
+        ),
+    }
+}
 
 fn notificar(titulo: &str, texto: &str) {
     let (titulo, texto) = (titulo.to_owned(), texto.to_owned());

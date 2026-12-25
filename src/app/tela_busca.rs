@@ -269,7 +269,7 @@ impl MareApp {
                 egui::Label::new(
                     RichText::new(
                         "No Jackett, use “Copy Torznab Feed” e a API Key do topo da página. Num RSS que aceita \
-                         pesquisa, escreva {busca} no lugar do texto. A busca não passa pela VPN.",
+                         pesquisa, escreva {busca} no lugar do texto. Com VPN, só fontes neste computador ou na rede local ficam fora dela.",
                     )
                     .size(12.0)
                     .color(p.muted),

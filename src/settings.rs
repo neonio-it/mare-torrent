@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::busca::Fonte;
 
+pub const PORTA_PADRAO: u16 = 6891;
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum Tema {
     Escuro,
@@ -50,7 +52,7 @@ impl Default for Settings {
             semear_depois: true,
             notificar: true,
             tema: Tema::Escuro,
-            porta: 6891,
+            porta: PORTA_PADRAO,
             vpn_adaptador: None,
             mcp_ativo: false,
             segundo_plano: true,
