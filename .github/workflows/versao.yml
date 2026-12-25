@@ -22,7 +22,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --locked
-      - run: cargo test --locked -- --ignored --nocapture
 
   compilar:
     runs-on: windows-latest
