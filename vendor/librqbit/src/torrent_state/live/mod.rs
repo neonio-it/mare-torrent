@@ -348,7 +348,7 @@ impl TorrentStateLive {
             state.clone().task_upload_scheduler(ratelimit_upload_rx),
         );
 
-        state.spawn_webseeds(&session.reqwest_client);
+        state.spawn_webseeds(&session.webseed_client);
         Ok(state)
     }
 

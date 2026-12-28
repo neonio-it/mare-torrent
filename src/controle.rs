@@ -24,6 +24,7 @@ use tokio::{
 use crate::{
     busca::{self, Fonte},
     engine::{Action, Engine, EngineEvent, EstadoRede, Remote, Resolution, Resolved, Row, Source, Status, Totals},
+    rede::IpVisivel,
     settings::{Settings, data_dir},
 };
 
@@ -225,6 +226,14 @@ async fn atender(pedido: Pedido, remote: &Remote, estado: &Estado) -> Result<Val
             let mut v = listar(&rows, totals, &p, filtro.as_deref(), busca.as_deref());
             if let EstadoRede::Vpn(a) = remote.rede() {
                 v["geral"]["vpn"] = json!(a.nome);
+                // Sem o IP: o assistente não precisa dele.
+                v["geral"]["vpn_situacao"] = json!(match remote.ip_visivel() {
+                    IpVisivel::Conferindo => "conferindo",
+                    IpVisivel::Escondido(_) => "ip_escondido",
+                    IpVisivel::Exposto(_) => "ip_exposto",
+                    IpVisivel::SemComparacao(_) => "nao_deu_para_comparar",
+                    IpVisivel::SemInternet => "vpn_sem_internet",
+                });
             }
             Ok(v)
         }
@@ -277,13 +286,13 @@ async fn atender(pedido: Pedido, remote: &Remote, estado: &Estado) -> Result<Val
             remote.send(EngineEvent::LimitsChanged { down_kbps: down, up_kbps: up });
             Ok(json!({ "limite_download_kbps": down, "limite_upload_kbps": up }))
         }
-        Pedido::Buscar { termo, limite } => buscar(estado, termo, limite).await,
+        Pedido::Buscar { termo, limite } => buscar(remote, estado, termo, limite).await,
         Pedido::ListarFontes => {
             let p = prefs.read().unwrap();
             Ok(json!({ "fontes": p.fontes.iter().map(fonte_json).collect::<Vec<_>>() }))
         }
         Pedido::AdicionarFonte { nome, url, chave } => {
-            let mut fonte = busca::testar(&nome, &url, &chave).await?;
+            let mut fonte = busca::testar(&nome, &url, &chave, &remote.saida()).await?;
             {
                 let mut p = prefs.write().unwrap();
                 if let Some(f) = p.fontes.iter().find(|f| f.url == fonte.url) {
@@ -318,7 +327,7 @@ fn fonte_json(f: &Fonte) -> Value {
     json!({ "nome": f.nome, "tipo": f.tipo, "servidor": f.servidor(), "ativa": f.ativa })
 }
 
-async fn buscar(estado: &Estado, termo: String, limite: usize) -> Result<Value, String> {
+async fn buscar(remote: &Remote, estado: &Estado, termo: String, limite: usize) -> Result<Value, String> {
     let termo = termo.trim().to_string();
     if termo.is_empty() {
         return Err("Diga o que buscar.".into());
@@ -332,7 +341,7 @@ async fn buscar(estado: &Estado, termo: String, limite: usize) -> Result<Value, 
     }
     let mut todos = Vec::new();
     let mut falhas = Vec::new();
-    busca::buscar(fontes, termo, |fonte, r| match r {
+    busca::buscar(fontes, termo, remote.saida(), |fonte, r| match r {
         Ok(lista) => todos.extend(lista),
         Err(erro) => falhas.push(json!({ "fonte": fonte, "erro": erro })),
     })
@@ -377,9 +386,23 @@ async fn resolver(remote: &Remote, estado: &Estado, origem: &str) -> Result<Reso
             .ok_or("Esse resultado não está mais guardado. Faça a busca de novo.")?;
         return remote.resolve(source, RESOLVE_TIMEOUT).await;
     }
+    // Só de conferir se o arquivo existe, o Windows já se identificaria para o outro computador.
+    // Quem escolhe o endereço aqui é o assistente, que pode ter sido enganado por um texto.
+    if caminho_de_rede(origem) {
+        return Err("Por segurança, o assistente não abre arquivos de outro computador da rede. A pessoa pode \
+                    adicionar esse .torrent pela janela do Maré."
+            .into());
+    }
     let source = Source::parse(origem)
         .ok_or("Isso não é um id de resultado de busca, um link magnet, um link http(s), um info-hash nem o caminho de um .torrent que existe.")?;
     remote.resolve(source, RESOLVE_TIMEOUT).await
+}
+
+/// `\\\\servidor\\pasta`, com qualquer mistura de barras. Ignora as mesmas bordas que `Source::parse`.
+fn caminho_de_rede(origem: &str) -> bool {
+    let barra = |c| matches!(c, '/' | '\\');
+    let mut c = origem.trim_start_matches(|c: char| c.is_whitespace() || c == '"').chars();
+    c.next().is_some_and(barra) && c.next().is_some_and(barra)
 }
 
 /// Marca só os arquivos pedidos pelo índice.
@@ -523,6 +546,16 @@ mod tests {
     }
 
     #[test]
+    fn assistente_nao_abre_caminho_de_rede() {
+        for c in [r"\\servidor\a.torrent", "//servidor/a.torrent", r#" "\/servidor\a.torrent""#, r"\\?\UNC\s\a.torrent"] {
+            assert!(caminho_de_rede(c), "{c}");
+        }
+        for c in [r"C:\a.torrent", "/tmp/a.torrent", "https://a.b/c.torrent", "magnet:?xt=urn:btih:a", ""] {
+            assert!(!caminho_de_rede(c), "{c}");
+        }
+    }
+
+    #[test]
     fn sem_a_senha_nao_responde() {
         let (rt, porta) = servidor(EstadoRede::Livre);
         rt.block_on(async {
@@ -545,7 +578,7 @@ mod tests {
 
     #[test]
     fn cadastra_busca_e_nao_mostra_a_chave() {
-        // A busca não depende da VPN; só adicionar o torrent depende.
+        // Sem a VPN, a busca ainda alcança uma fonte neste computador; o torrent não.
         let (rt, porta) = servidor(EstadoRede::SemVpn("ProtonVPN".into()));
         rt.block_on(async {
             let pedir = |pedido| async move {
