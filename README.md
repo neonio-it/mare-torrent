@@ -60,6 +60,7 @@ DHT, trackers, download direto de sites, busca, atualização e a resolução de
 cair, o motor para, e volta sozinho quando ela reconectar. Se ela já estiver desligada quando o Maré
 abrir, nada sai até ela conectar.
 
+- Sem VPN escolhida, o rodapé avisa **Sem VPN**; clicar nele abre a escolha da VPN.
 - O rodapé mostra se a VPN esconde mesmo o seu IP. Para isso o Maré pergunta o IP à Cloudflare, por
   dentro da VPN, a cada 10 minutos, e à Amazon, pela rede normal, ao conectar ou se o IP da VPN mudar.
 - Os nomes são resolvidos por DNS sobre HTTPS (Cloudflare e, se ela falhar, Google), por dentro da

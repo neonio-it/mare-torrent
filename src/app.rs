@@ -120,6 +120,8 @@ pub struct MareApp {
     queue: VecDeque<Source>,
     delete: Option<DeleteDialog>,
     show_settings: bool,
+    /// Rola as configurações, ao abrir, até a parte da VPN.
+    mostrar_vpn: bool,
     toasts: Vec<Toast>,
     next_req: u64,
 
@@ -183,6 +185,7 @@ impl MareApp {
             queue: VecDeque::new(),
             delete: None,
             show_settings: false,
+            mostrar_vpn: false,
             toasts: Vec::new(),
             next_req: 1,
             start_error: None,
@@ -673,7 +676,20 @@ impl MareApp {
                             EstadoRede::SemVpn(_) => {
                                 ui.label(small("🔒 VPN desconectada".into(), p.danger));
                             }
-                            EstadoRede::Livre | EstadoRede::Iniciando => {}
+                            EstadoRede::Livre => {
+                                // Outra VPN pode estar cuidando do PC todo; o Maré só sabe que não a exige.
+                                let aviso = egui::Label::new(small("⚠ Sem VPN".into(), p.warning)).sense(Sense::click());
+                                let clicou = ui
+                                    .add(aviso)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("O Maré não está exigindo VPN: quem baixa o mesmo torrent pode ver o seu IP. Clique para escolher a VPN.")
+                                    .clicked();
+                                if clicou {
+                                    self.show_settings = true;
+                                    self.mostrar_vpn = true;
+                                }
+                            }
+                            EstadoRede::Iniciando => {}
                         }
                         if matches!(rede, EstadoRede::SemVpn(_)) {
                             // O aviso acima já explica; não há porta nem início em andamento.
@@ -1277,6 +1293,9 @@ impl MareApp {
                 });
 
                 ui.add_space(8.0);
+                if std::mem::take(&mut self.mostrar_vpn) {
+                    ui.scroll_to_cursor(Some(Align::Min));
+                }
                 widgets::section(ui, &p, "VPN");
                 let atual = self.settings.vpn_adaptador.clone();
                 let mut escolha = atual.clone();
