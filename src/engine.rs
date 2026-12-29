@@ -510,7 +510,17 @@ impl Supervisor {
         let limits = *self.limits.read().unwrap();
         // Tenta a porta escolhida; se estiver ocupada, deixa o sistema escolher uma.
         let nova = |port| {
-            Session::new_with_opts(self.downloads.clone(), session_options(port, limits, vpn.clone()))
+            #[allow(unused_mut)]
+            let mut opts = session_options(port, limits, vpn.clone());
+            // O firewall do Windows pergunta uma vez por executável, e cada versão dos testes é
+            // um executável novo: no PC de alguém, eles não abrem portas para a rede. No CI, sim.
+            #[cfg(all(test, windows))]
+            if std::env::var_os("CI").is_none() {
+                opts.listen = None;
+                opts.dht = None;
+                opts.disable_local_service_discovery = true;
+            }
+            Session::new_with_opts(self.downloads.clone(), opts)
         };
         let mut result = nova(self.port).await;
         if result.is_err() && self.port != 0 {
