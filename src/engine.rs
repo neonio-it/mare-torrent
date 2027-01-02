@@ -926,6 +926,10 @@ fn friendly_error(e: &anyhow::Error) -> String {
         "Esse link magnet não é válido.".into()
     } else if low.contains("unsafe name in torrent") {
         "Esse torrent tem um nome de arquivo que não é seguro no Windows. O Maré não o abre.".into()
+    } else if low.contains("malformed torrent") {
+        "Esse torrent está malformado. O Maré não o abre.".into()
+    } else if low.contains("too many files in torrent") {
+        "Esse torrent tem arquivos demais (o limite é de 200 mil). O Maré não o abre.".into()
     } else if low.contains("error decoding") || low.contains("bencode") || low.contains("torrent_from_bytes") {
         "Esse arquivo não parece ser um .torrent válido.".into()
     } else if low.contains("error downloading") || low.contains("dns") || low.contains("connect") && low.contains("http") {
@@ -1120,12 +1124,12 @@ mod tests {
             let opts = AddTorrentOptions { list_only: true, ..Default::default() };
             sessao.add_torrent(AddTorrent::from_bytes(torrent_com(pasta, arquivo, "")), Some(opts)).await
         };
-        for ruim in ["C:prova.dll", "C:", "a:b", ".. ", "..", "a/b", "a\\b"] {
+        for ruim in ["foto\u{202e}gpj.exe", "foto\u{2067}gpj.exe", "C:prova.dll", "C:", "a:b", ".. ", "..", "a/b", "a\\b"] {
             assert!(abrir("pacote", ruim).await.is_err(), "{ruim}");
         }
         let e = abrir("C:pacote", "ok").await.err().unwrap();
         assert!(friendly_error(&e).contains("não é seguro"), "{e:#}");
-        for bom in ["a.b", "...e fim.mkv", ".oculto", "Ação (2026) [x]"] {
+        for bom in ["a.b", "...e fim.mkv", ".oculto", "صورة.jpg", "Ação (2026) [x]"] {
             assert!(abrir("pacote", bom).await.is_ok(), "{bom}");
         }
         sessao.stop().await;
@@ -1160,6 +1164,59 @@ mod tests {
             assert_eq!(p.iter().any(|p| p.contains(&format!("/{host}/"))), chega, "{host}: {p:?}");
             assert!(!p.iter().any(|p| p.contains("alvo")), "{p:?}");
         }
+        sessao.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// O tracker também é escolhido pelo autor do torrent: nem direto, nem por redirecionamento,
+    /// nem por um nome que leva a este computador. Um tracker local comum segue valendo.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tracker_nao_alcanca_a_rede_local() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let porta = l.local_addr().unwrap().port();
+        let pedidos: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let anotar = pedidos.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = vec![0; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let linha = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or_default().to_string();
+                anotar.lock().unwrap().push(linha.split(['?', ' ']).nth(1).unwrap_or_default().into());
+                let r = "HTTP/1.1 302 Found\r\nLocation: /alvo?acao=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(r.as_bytes()).await;
+            }
+        });
+        let (sessao, dir) = sessao_isolada("tracker-local").await;
+        let trackers = ["127.0.0.1:P/cgi", "127.0.0.1:P/announce?acao=1", "localhost:P/announce", "127.0.0.1:P/announce"];
+        let trackers = trackers.iter().map(|t| format!("http://{}", t.replace('P', &porta.to_string()))).collect();
+        let opts = AddTorrentOptions { trackers: Some(trackers), ..Default::default() };
+        sessao.add_torrent(AddTorrent::from_bytes(torrent_com("t", "b", "")), Some(opts)).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(*pedidos.lock().unwrap(), ["/announce"]);
+        sessao.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recusa_torrent_malformado() {
+        let (sessao, dir) = sessao_isolada("malformado").await;
+        let abrir = async |arquivos: &str, parte: &str| {
+            let mut t = format!("d4:infod{arquivos}4:name1:t12:piece lengthi{parte}e6:pieces20:").into_bytes();
+            t.extend([7u8; 20]);
+            t.extend(b"ee");
+            let opts = AddTorrentOptions { list_only: true, ..Default::default() };
+            sessao.add_torrent(AddTorrent::from_bytes(t), Some(opts)).await.err().map(|e| friendly_error(&e))
+        };
+        assert_eq!(abrir("6:lengthi5e", "16384").await, None);
+        let max = u64::MAX;
+        let soma = format!("5:filesld6:lengthi{max}e4:pathl1:aeed6:lengthi10e4:pathl1:beee");
+        for (arquivos, parte) in [("6:lengthi5e", "0"), ("6:lengthi99999e", "16384"), (&format!("6:lengthi{max}e"), "16384"), (&soma, "16384")] {
+            assert!(abrir(arquivos, parte).await.unwrap().contains("malformado"), "{arquivos} {parte}");
+        }
+        let muitos: String = (0..200_001).map(|i| format!("d6:lengthi0e4:pathl6:{i:06}ee")).collect();
+        assert!(abrir(&format!("5:filesl{muitos}e"), "16384").await.unwrap().contains("demais"));
         sessao.stop().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

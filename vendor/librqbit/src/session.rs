@@ -36,7 +36,8 @@ use crate::{
     },
     torrent_state::{
         ManagedTorrentHandle, ManagedTorrentLocked, ManagedTorrentOptions, ManagedTorrentState,
-        TorrentMetadata, TorrentStateLive, initializing::TorrentStateInitializing,
+        TorrentMetadata, TorrentStateLive, check_info, initializing::TorrentStateInitializing,
+        live::webseed::tracker_allowed,
     },
     type_aliases::{BoxAsyncReadVectored, BoxAsyncWrite, PeerStream},
 };
@@ -120,7 +121,7 @@ pub struct Session {
     pub(crate) connector: Arc<StreamConnector>,
     pub(crate) reqwest_client: reqwest::Client,
     /// Maré: same as above, but can't be led to the local network by a torrent.
-    pub(crate) webseed_client: reqwest::Client,
+    pub(crate) torrent_http_client: reqwest::Client,
     udp_tracker_client: UdpTrackerClient,
     disable_trackers: bool,
 
@@ -780,7 +781,7 @@ impl Session {
                     .context("error building HTTP(S) client")
             };
             let reqwest_client = http_client(false)?;
-            let webseed_client = http_client(true)?;
+            let torrent_http_client = http_client(true)?;
 
             let stream_connector = Arc::new(
                 StreamConnector::new(StreamConnectorArgs {
@@ -851,7 +852,7 @@ impl Session {
                 listen_addr: listen_result.as_ref().map(|l| l.addr),
                 default_storage_factory: opts.default_storage_factory,
                 reqwest_client,
-                webseed_client,
+                torrent_http_client,
                 connector: stream_connector,
                 root_span: opts.root_span,
                 stats: Arc::new(SessionStats::new()),
@@ -1218,7 +1219,10 @@ impl Session {
                     InternalAddResult {
                         info_hash: torrent.meta.info_hash,
                         metadata: Some(TorrentMetadata::new(
-                            torrent.meta.info.data.validate()?,
+                            {
+                                check_info(&torrent.meta.info.data)?;
+                                torrent.meta.info.data.validate()?
+                            },
                             torrent.torrent_bytes,
                             torrent.meta.info.raw_bytes.0,
                         )?),
@@ -1630,6 +1634,14 @@ impl Session {
             trackers.extend(self.trackers.iter().cloned());
         }
 
+        trackers.retain(|url| {
+            let ok = tracker_allowed(url);
+            if !ok {
+                debug!(%url, "ignoring tracker on the local network");
+            }
+            ok
+        });
+
         let tracker_rx_stats = PeerRxTorrentInfo {
             info_hash,
             session: self.clone(),
@@ -1641,7 +1653,7 @@ impl Session {
             Box::new(tracker_rx_stats),
             force_tracker_interval,
             self.announce_port().unwrap_or(4240),
-            self.reqwest_client.clone(),
+            self.torrent_http_client.clone(),
             self.udp_tracker_client.clone(),
         );
 
@@ -1723,6 +1735,7 @@ impl Session {
                 seen,
             } => {
                 trace!(?info, "received result from DHT");
+                check_info(&info)?;
                 let info = info.validate()?;
                 Ok(ResolveMagnetResult {
                     metadata: TorrentMetadata::new(

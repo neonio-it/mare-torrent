@@ -24,7 +24,7 @@ use librqbit_core::hash_id::Id20;
 use librqbit_core::lengths::Lengths;
 
 use librqbit_core::spawn_utils::spawn_with_cancel;
-use librqbit_core::torrent_metainfo::ValidatedTorrentMetaV1Info;
+use librqbit_core::torrent_metainfo::{TorrentMetaV1Info, ValidatedTorrentMetaV1Info};
 pub use live::*;
 use parking_lot::RwLock;
 
@@ -134,6 +134,31 @@ impl ManagedTorrentOptions {
     }
 }
 
+/// Maré: the most files accepted in one torrent. Each one costs memory even before the download.
+const MAX_FILES: usize = 200_000;
+
+/// Maré: what `validate()` assumes instead of checking. Run it before that.
+pub(crate) fn check_info<B: AsRef<[u8]>>(info: &TorrentMetaV1Info<B>) -> anyhow::Result<()> {
+    let files = info.files.as_deref().unwrap_or_default();
+    if files.len() > MAX_FILES {
+        bail!("too many files in torrent: {}", files.len());
+    }
+    let total = files
+        .iter()
+        .map(|f| f.length)
+        .chain(info.length)
+        .try_fold(0u64, |sum, len| sum.checked_add(len))
+        .context("malformed torrent: total size overflows")?;
+    if info.piece_length == 0 {
+        bail!("malformed torrent: zero piece length");
+    }
+    let pieces = total.div_ceil(info.piece_length as u64);
+    if pieces > (info.pieces.as_ref().len() / 20) as u64 {
+        bail!("malformed torrent: missing piece hashes");
+    }
+    Ok(())
+}
+
 /// Maré: every name in the torrent must be a plain file name on Windows too. Used for new torrents,
 /// magnets and torrents restored from disk.
 fn check_names(info: &ValidatedTorrentMetaV1Info<ByteBufOwned>) -> anyhow::Result<()> {
@@ -141,6 +166,8 @@ fn check_names(info: &ValidatedTorrentMetaV1Info<ByteBufOwned>) -> anyhow::Resul
         n.contains(['/', '\\', ':', '\0'])
             // Windows ignores trailing dots and spaces.
             || (n.starts_with("..") && n.trim_end_matches([' ', '.']).is_empty())
+            // Invisible characters that reorder the text and can disguise the extension.
+            || n.contains(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
     };
     let name = info.name();
     if let Some(n) = name.iter().find(|n| bad(n)) {
