@@ -47,7 +47,7 @@ pub(crate) mod webseed;
 use std::{
     borrow::Cow,
     collections::HashSet,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     num::NonZeroU32,
     sync::{
         Arc,
@@ -97,6 +97,7 @@ use crate::{
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
     torrent_state::{peer::Peer, utils::atomic_inc},
+    torrent_state::live::webseed::is_local_ip,
     type_aliases::{BF, FilePriorities, FileStorage, PeerHandle},
 };
 
@@ -348,7 +349,7 @@ impl TorrentStateLive {
             state.clone().task_upload_scheduler(ratelimit_upload_rx),
         );
 
-        state.spawn_webseeds(&session.webseed_client);
+        state.spawn_webseeds(&session.torrent_http_client);
         Ok(state)
     }
 
@@ -950,6 +951,10 @@ impl TorrentStateLive {
                 return Ok(());
             }
 
+            // Maré: addresses of the local network are only for peers in it.
+            let filter =
+                |addr: &&SocketAddr| is_local_ip(this_peer_addr.ip()) || !is_local_ip(addr.ip());
+
             {
                 let live_peers = self.peers.live_outgoing_peers.read();
                 connected.clear();
@@ -958,6 +963,7 @@ impl TorrentStateLive {
                 connected.extend(
                     live_peers
                         .difference(&peer_view_of_live_peers)
+                        .filter(filter)
                         .take(MAX_SENT_PEERS)
                         .copied(),
                 );
@@ -970,20 +976,6 @@ impl TorrentStateLive {
             }
 
             trace!(connected_len = connected.len(), dropped_len = dropped.len());
-
-            let peer_ip_non_local = match this_peer_addr.ip() {
-                IpAddr::V4(a) => !a.is_loopback() && !a.is_private(),
-                IpAddr::V6(a) => !a.is_loopback() && !a.is_unique_local(),
-            };
-
-            let other_ip_is_local = |addr: &IpAddr| match addr {
-                IpAddr::V4(a) => a.is_loopback() || a.is_private(),
-                IpAddr::V6(a) => {
-                    a.is_loopback() || a.is_unicast_link_local() || a.is_unique_local()
-                }
-            };
-
-            let filter = |addr: &SocketAddr| !(peer_ip_non_local && other_ip_is_local(&addr.ip()));
 
             // BEP 11 - Dont send closed if they are now in live
             // it's assured by mutual exclusion of two  above sets  if in sent_peers_live, it cannot be in addrs_live_to_sent,
@@ -1001,7 +993,7 @@ impl TorrentStateLive {
                 for addr in &dropped {
                     peer_view_of_live_peers.remove(addr);
                 }
-                peer_view_of_live_peers.extend(connected.iter().filter(|a| filter(a)).copied());
+                peer_view_of_live_peers.extend(connected.iter().copied());
             }
         }
     }

@@ -61,10 +61,16 @@ pub(crate) fn parse_url_list(torrent_bytes: &[u8]) -> Vec<Url> {
         .collect()
 }
 
-fn is_local_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_local_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(ip) => {
-            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.octets()[0] == 0
+            let [a, b, ..] = ip.octets();
+            // 100.64.0.0/10 is used by VPNs such as Tailscale to reach the person's other machines.
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || a == 0
+                || (a == 100 && b & 0xc0 == 64)
         }
         IpAddr::V6(ip) => {
             ip.is_loopback()
@@ -90,6 +96,13 @@ fn allowed(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
         && url.has_host()
         && !(is_local(url) && url.query().is_some())
+}
+
+/// HTTP trackers are also picked by the torrent's author, and the announce adds its own query string.
+/// A tracker on the local network is only accepted at the usual path.
+pub(crate) fn tracker_allowed(url: &Url) -> bool {
+    !matches!(url.scheme(), "http" | "https")
+        || (allowed(url) && (!is_local(url) || url.path() == "/announce"))
 }
 
 /// The same rule for what only shows up during the request: redirects and name resolution.
